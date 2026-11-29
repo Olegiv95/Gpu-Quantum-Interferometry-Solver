@@ -79,8 +79,7 @@ Supply the model, time grid, and sweep axes; optional settings use defaults. For
 
 ### Lindblad Equation Parameter Sweep
 
-A complete interferogram of a driven two-level system (energy gap `Delta = 1`), swept over detuning `eps` and
-drive amplitude `A`:
+Example: a complete interferogram of a driven two-level system, swept over detuning `eps` and drive amplitude `A`:
 
 ```python
 import numpy as np
@@ -88,11 +87,11 @@ import sympy as sp
 import matplotlib.pyplot as plt
 from gqis import mesolve_2D
 
-w = 1.14; gamma1 = 0.009; gamma2 = 0.012  # drive frequency, relaxation and dephasing rates
+Delta = 1; w = 1.14; gamma1 = 0.009; gamma2 = 0.012  # energy gap, drive frequency, relaxation and dephasing rates
 eps, A, t, Drive = sp.symbols("eps A t Drive", real=True)  # SymPy symbols
 sx = sp.Matrix([[0, 1], [1, 0]]); sz = sp.diag(1, -1); sm = sp.Matrix([[0, 1], [0, 0]])
 
-H = 0.5 * sx + 0.5 * Drive * sz                       # Drive: replaced by the drive expression below
+H = 0.5 * Delta * sx + 0.5 * Drive * sz               # Drive: replaced by the drive expression below
 c_ops = [sp.sqrt(gamma1) * sm, sp.sqrt(gamma2) * sz]  # collapse operators
 e_op = sp.diag(0, 1)                                  # excited-state occupation
 tlist = np.linspace(0, 30 * 2 * np.pi / w, 7681)      # 30 drive periods
@@ -100,8 +99,8 @@ eps_list = np.linspace(-18, 18, 512)                  # detuning range
 A_list = np.linspace(0, 18, 512)                      # drive amplitude range
 
 result = mesolve_2D(H, eps + A * sp.sin(w * t), c_ops, e_op, tlist,
-                    var_arrays={eps: eps_list, A: A_list},
-                    calibrate_timesteps=True)  # recommended: time step from the convergence of the result
+            var_arrays={eps: eps_list, A: A_list},
+            calibrate_timesteps=True)  # recommended: time step from the convergence of the result
 
 plt.imshow(np.abs(result).T, origin="lower", aspect="auto", cmap="jet", extent=[-18, 18, 0, 18])
 plt.xlabel(r"$\epsilon/\Delta$"); plt.ylabel(r"$A/\Delta$")
