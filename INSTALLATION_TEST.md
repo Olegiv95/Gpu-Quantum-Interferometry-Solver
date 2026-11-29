@@ -77,8 +77,7 @@ Conda environment:
 python -m pip install "gqis[opencl]"
 ```
 
-A CPU is used only when a CPU OpenCL runtime is installed and visible to the OpenCL loader. In a Conda
-environment, the tested Intel runtime installs with:
+In a Conda environment, the tested Intel CPU runtime installs with:
 
 ```text
 conda install -c conda-forge pyopencl intel-opencl-rt
@@ -122,12 +121,13 @@ Installation test: PASS (6/6 stages)
 Environment check: PASS
 ```
 
-The generated code is CUDA C for both backends; for OpenCL, GQIS translates it when the kernel is compiled.
+Stage 2, "CUDA code generation", applies to both backends: for OpenCL, GQIS translates the generated CUDA C when
+the kernel is compiled.
 
 With the default `backend="auto"`, GQIS uses CUDA when CuPy finds an NVIDIA GPU, and otherwise the fastest
 OpenCL device; the first solve call prints the backend and device it chose. With neither backend available, it
-stops with "No suitable backend found". `gqis-check --installation-test --backend opencl` tests OpenCL also where
-CUDA is available. To choose a backend or device in a solve call, pass `backend` and `device`; see
+stops with "No suitable backend found". `gqis-check --installation-test --backend opencl` tests the OpenCL backend
+even when CUDA is available. To choose a backend or device in a solve call, pass `backend` and `device`; see
 [backend](GQIS_API.md#backend-cuda-or-opencl).
 
 No separate environment is needed when this test passes. If installation or

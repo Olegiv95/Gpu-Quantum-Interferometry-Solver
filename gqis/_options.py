@@ -7,8 +7,8 @@ import inspect
 OPTION_GROUPS = {
     "consts": ("const_values", "runtime_consts", "keep_symbolic_consts", "auto_runtime_consts"),
     "initial": ("rho0", "rho0_var_arrays", "rho0_values", "y0_values", "t_in"),
-    "output": ("warmup_time", "return_time_trace", "time_trace_every", "time_trace_samples_per_period",
-               "solver_samples_per_period", "return_device"),
+    "output": ("warmup_time", "mean_interpolation", "return_time_trace", "time_trace_every",
+               "time_trace_samples_per_period", "solver_samples_per_period", "return_device"),
     "solver_options": ("solver", "fp64", "solver_frequency", "adaptive_options"),
     "codegen": ("RHSreuse", "kernel_template_file", "unroll", "pre_expand", "collect_rho", "factor_terms",
                 "cse_batch_size", "cse_simplify", "hoist_rho_independent", "symbolic_workers",

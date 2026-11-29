@@ -3,9 +3,8 @@
 The GPU Quantum Interferometry Solver (`GQIS`) is a Python GPU solver package for large sweeps over
 parameters and initial conditions of driven open quantum systems and general ordinary differential equations (ODEs).
 GQIS evaluates independent simulations in parallel, typically on a graphics processing unit (GPU), from small
-calculations to grids containing millions or even billions of parameter sets. It runs through CUDA on NVIDIA GPUs
-and through OpenCL on any OpenCL device, including other GPUs and CPUs, at almost the same speed as CUDA on the
-same hardware.
+calculations to grids containing millions or even billions of parameter sets. It runs on NVIDIA GPUs through CUDA
+and on other GPUs and CPUs through OpenCL.
 
 The model of the dissipative quantum system is written symbolically: the Hamiltonian, drive, collapse
 operators, and measured operator are SymPy expressions. GQIS converts this model into the system of
@@ -17,11 +16,11 @@ The same engine also accepts general ODEs defined in SymPy directly, for various
 
 ## Why GQIS Was Created
 
-High-resolution quantum interferometry requires a parameter sweep that repeats the same time evolution calculation for
-every point of a two-dimensional map of physical parameters. Fitting a
-model to experimental data often requires the complete map to be recalculated for many candidate parameter sets. The
-slowness of these calculations on a central processing unit (CPU) motivated this project: one sufficiently resolved
-interferogram could take from 30 minutes to several hours. Repeating that calculation during parameter fitting could
+High-resolution quantum interferometry requires a parameter sweep that repeats the same time evolution calculation
+for every point of a two-dimensional map of physical parameters. Fitting a model to experimental data often requires
+the complete map to be recalculated for many candidate parameter sets. The slowness of these calculations on a
+central processing unit (CPU) with existing packages motivated this project: one sufficiently resolved interferogram
+could take from 30 minutes to several hours or more. Repeating that calculation during parameter fitting could
 therefore take days or weeks, while reducing the resolution risked missing narrow interference fringes.
 
 Many quantum-dynamics packages evaluated during GQIS development were designed primarily to evolve one parameter set
@@ -32,37 +31,30 @@ before GPU execution. Structural changes to the Hamiltonian, collapse operators,
 required the reduced ODE system to be derived and implemented again. Since then, dynamiqs, built on JAX, has
 improved its batched parameter sweeps on the GPU (on Linux or WSL) to a performance similar to that of Julia.
 
-GQIS removes both limitations. It takes a symbolic open-system model, derives and optimizes the
-density-matrix equations automatically, and compiles them into a CUDA kernel that calculates the whole
-parameter sweep in one call, as described in [Solver Pipeline](#solver-pipeline). On the reference NVIDIA GeForce RTX 3080 desktop GPU, representative `2048 x 2048` interferograms
-complete in a few seconds,
-making repeated parameter studies and animations that vary an additional physical parameter feasible.
+GQIS removes both limitations. It takes a symbolic open-system model, derives the density-matrix equations
+automatically, reduces them to a system of independent real equations, optimizes them, and compiles them into a
+CUDA/OpenCL kernel that calculates the whole parameter sweep in one call, as described in
+[Solver Pipeline](#solver-pipeline). On the reference NVIDIA GeForce RTX 3080 desktop GPU, representative
+`2048 x 2048` interferograms complete in a few seconds, making repeated parameter studies and animations that vary
+an additional physical parameter feasible.
 Timing comparisons with QuTiP, Julia DiffEqGPU and dynamiqs are reported in
 [Validation And Performance](#validation-and-performance).
 
 ## Installation
 
-GQIS requires Python 3.10 or newer and either an NVIDIA CUDA-capable GPU with a compatible NVIDIA driver and CUDA
-libraries matching the selected CuPy package, or any OpenCL device (see below).
+GQIS requires Python 3.10 or newer and one of two backends: CUDA (an NVIDIA GPU with its driver and the CUDA
+libraries of the selected CuPy package) or OpenCL (any GPU or CPU with an OpenCL driver).
 
-With a local CUDA 12 Toolkit, install:
+For an NVIDIA GPU, install:
 
 ```bash
+pip install "cupy-cuda12x[ctk]"  # first, only without a local CUDA Toolkit: CUDA runtime libraries
 pip install "gqis[cuda12]"
 ```
 
-Without a local CUDA Toolkit, use pip to install the CUDA 12 runtime libraries and GQIS:
+For CUDA 11 or 13, see [CUDA version selection](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/INSTALLATION_TEST.md#cuda-version-selection).
 
-```bash
-pip install "cupy-cuda12x[ctk]"
-pip install "gqis[cuda12]"
-```
-
-Installing the CUDA libraries with pip, as above, has been tested with CUDA 12. When using a local Toolkit with another CUDA
-major version, replace `cuda12` with `cuda11` or `cuda13`.
-
-For other GPUs or a CPU, install the OpenCL backend; it needs the OpenCL driver of the device (included in
-NVIDIA, AMD and Intel GPU drivers; CPUs need a CPU OpenCL runtime):
+For other GPUs or a CPU, install the OpenCL backend instead:
 
 ```bash
 pip install "gqis[opencl]"
@@ -87,35 +79,55 @@ Supply the model, time grid, and sweep axes; optional settings use defaults. For
 
 ### Lindblad Equation Parameter Sweep
 
-Import the packaged solver and pass a symbolic model plus one or two numerical sweep axes:
+A complete interferogram of a driven two-level system (energy gap `Delta = 1`), swept over detuning `eps` and
+drive amplitude `A`:
 
 ```python
+import numpy as np
+import sympy as sp
+import matplotlib.pyplot as plt
 from gqis import mesolve_2D
 
-result = mesolve_2D(
-    H, Drive, Col_Ops, mean_operator, tlist,
-    var_arrays={eps: eps_values, A: amplitude_values},
-    calibrate_timesteps=True,  # recommended: time step from the convergence of the result
-)
+w = 1.14; gamma1 = 0.009; gamma2 = 0.012  # drive frequency, relaxation and dephasing rates
+eps, A, t, Drive = sp.symbols("eps A t Drive", real=True)  # SymPy symbols
+sx = sp.Matrix([[0, 1], [1, 0]]); sz = sp.diag(1, -1); sm = sp.Matrix([[0, 1], [0, 0]])
+
+H = 0.5 * sx + 0.5 * Drive * sz                       # Drive: replaced by the drive expression below
+c_ops = [sp.sqrt(gamma1) * sm, sp.sqrt(gamma2) * sz]  # collapse operators
+e_op = sp.diag(0, 1)                                  # excited-state occupation
+tlist = np.linspace(0, 30 * 2 * np.pi / w, 7681)      # 30 drive periods
+eps_list = np.linspace(-18, 18, 512)                  # detuning range
+A_list = np.linspace(0, 18, 512)                      # drive amplitude range
+
+result = mesolve_2D(H, eps + A * sp.sin(w * t), c_ops, e_op, tlist,
+                    var_arrays={eps: eps_list, A: A_list},
+                    calibrate_timesteps=True)  # recommended: time step from the convergence of the result
+
+plt.imshow(np.abs(result).T, origin="lower", aspect="auto", cmap="jet", extent=[-18, 18, 0, 18])
+plt.xlabel(r"$\epsilon/\Delta$"); plt.ylabel(r"$A/\Delta$")
+plt.colorbar(label="excited-state occupation")
+plt.show()
 ```
 
-The mandatory arguments are five positional ones and the sweep axes:
+The mandatory arguments of `mesolve_2D` are five positional ones and the sweep axes (the names used in the
+example in parentheses):
 
 1. `H`: `N x N` symbolic Hamiltonian, where `N` is the number of simulated quantum levels.
-2. `Drive`: SymPy expression for the time-dependent drive, or a dictionary defining multiple time-dependent terms.
-3. `Col_Ops`: sequence of `N x N` Lindblad collapse operators representing processes such as relaxation and dephasing.
-4. `mean_operator`: `N x N` operator associated with the physical quantity whose expectation value is requested.
+2. `Drive` (`eps + A * sp.sin(w * t)`): SymPy expression for the time-dependent drive, which replaces the symbol
+   named `Drive` in `H`, or a dictionary mapping several placeholder symbols in `H` to their time-dependent terms.
+3. `Col_Ops` (`c_ops`): sequence of `N x N` Lindblad collapse operators representing processes such as relaxation
+   and dephasing.
+4. `mean_operator` (`e_op`): `N x N` operator associated with the physical quantity whose expectation value is
+   requested.
 5. `tlist`: one-dimensional, uniformly spaced time grid beginning at zero.
 6. `var_arrays`: one or two sweep axes, passed by keyword as a dictionary that maps each swept symbol to its
    array of values.
 
-`calibrate_timesteps=True` is optional and off by default, but recommended. It chooses the time step
-automatically from the convergence of the result, so `tlist` only needs to give the duration and a starting
-grid; see [Automatic Time-Step Calibration](#automatic-time-step-calibration).
+By default, the solver uses fourth-order Runge-Kutta (RK4), and the example above returns one time-averaged
+expectation value of `mean_operator` for every combination of parameter values from the two sweep arrays.
 
-By default, the solver uses fourth-order Runge-Kutta (RK4), and the example
-above returns one time-averaged expectation value of `mean_operator` for every combination of parameter values from the
-two sweep arrays.
+`calibrate_timesteps=True` (optional, recommended) chooses the time step automatically, so `tlist` only gives the
+duration and a starting grid; see [Automatic Time-Step Calibration](#automatic-time-step-calibration).
 
 ### General ODE Sweeps
 
@@ -150,8 +162,7 @@ The solver and the time step are chosen in the same way for both `mesolve_2D` an
 The available solvers are `rk4` (default), `lserk4`, `lserk4f`, `dp5`, `tsit5`, `anas5`, `ab5`, `alshina6`, `dop853` and
 `tsit5a`. Set `solver="tsit5"`, for example, to change the integration method. RK4 is a useful starting
 point. The low-storage `lserk4` and `lserk4f` are faster for large systems, higher-order methods can reach tighter
-accuracy with coarser steps, and `tsit5a` adapts its step size for each parameter point between the `tlist`
-output times. The [solver comparison table](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/GQIS_API.md#available-solvers)
+accuracy with coarser steps, and `tsit5a` adapts its step size for each parameter point. The [solver comparison table](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/GQIS_API.md#available-solvers)
 summarizes their costs and uses; [Benchmark 03](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/BENCHMARKS.md#benchmark-03-accuracy-and-convergence) compares the time
 needed to satisfy chosen error limits.
 
@@ -208,10 +219,11 @@ GQIS consists of two principal components:
    a coupled system of independent real ODEs, eliminates repeated operations, precomputes combinations that depend only on
    parameters where possible, and emits CUDA C expressions for the right-hand side (RHS), meaning the time
    derivatives in the ODE system.
-2. **CUDA execution kernel:** uses the selected integration method, with RK4 as the default and one parameter set per GPU thread. In
-   the output modes for averaged and final values, it retains only the state and intermediate values needed for integration, calculates
-   the requested expectation values during evolution, and returns the time average, the final expectation value or the final reduced density matrix
-   without storing the complete time evolution in GPU memory.
+2. **CUDA/OpenCL execution kernel:** uses the selected integration method, with RK4 as the default and one
+   parameter set per GPU thread. In the output modes for averaged and final values, it retains only the state and
+   intermediate values needed for integration, calculates the requested expectation values during evolution, and
+   returns the time average, the final expectation value or the final reduced density matrix without storing the
+   complete time evolution in GPU memory.
 
 The symbolic generator starts from the Lindblad master equation
 
@@ -278,7 +290,7 @@ For a new model, the pipeline has the following stages (`odesolve_2D` starts fro
   <tr align="center">
     <td><strong>8.</strong> Launch the 2D sweep:<br>one thread per point</td>
     <td>&larr;</td>
-    <td><strong>7.</strong> Compile and cache<br>with CuPy (CUDA)<br>or pyopencl (OpenCL)</td>
+    <td><strong>7.</strong> Compile and cache<br>with CuPy (CUDA)/OpenCL</td>
     <td>&larr;</td>
     <td><strong>6.</strong> Insert code into<br>the kernel template</td>
     <td>&larr;</td>
@@ -296,7 +308,7 @@ For a new model, the pipeline has the following stages (`odesolve_2D` starts fro
   </tr>
 </table>
 
-Later calls can reuse the generated RHS and compiled CUDA kernel when the symbolic structure of the model is unchanged,
+Later calls can reuse the generated RHS and compiled kernel when the symbolic structure of the model is unchanged,
 so they can start from stage 8. Sweep arrays, numerically supplied initial states, and the numerical values of selected
 constants deliberately kept symbolic may then change without recompilation. This supports parameter fitting, repeated sweeps and animations
 that vary physical parameters between calls. See [Reusing The ODE In Repeated
@@ -319,12 +331,12 @@ With the OpenCL backend, use `gqis[opencl,examples]`.
 
 | Script | Demonstration |
 | --- | --- |
-| `Examples/Example_01_two_level_basic.py` | Basic two-level interferogram. |
-| `Examples/Example_02_four_level_interferogram.py` | Coupled qubit-resonator interferogram. |
-| `Examples/Example_03_two_level_animation.py` | Two-level animation that reuses the generated equations and compiled kernel between frames. |
-| `Examples/Example_04_four_level_animation.py` | Four-level animation that changes selected physical constants without recompilation. |
-| `Examples/Example_05_initial_condition_sweep_gate_fidelity.py` | Sweep over initial states and comparison of gate fidelities. |
-| `Examples/Example_06_symbolic_ode_sweep.py` | General ODE API: live Duffing phase-space animation. |
+| [`Examples/Example_01_two_level_basic.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_01_two_level_basic.py) | Basic two-level interferogram. |
+| [`Examples/Example_02_four_level_interferogram.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_02_four_level_interferogram.py) | Coupled qubit-resonator interferogram. |
+| [`Examples/Example_03_two_level_animation.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_03_two_level_animation.py) | Two-level animation that reuses the generated equations and compiled kernel between frames. |
+| [`Examples/Example_04_four_level_animation.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_04_four_level_animation.py) | Four-level animation that changes selected physical constants without recompilation. |
+| [`Examples/Example_05_initial_condition_sweep_gate_fidelity.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_05_initial_condition_sweep_gate_fidelity.py) | Sweep over initial states and comparison of gate fidelities. |
+| [`Examples/Example_06_symbolic_ode_sweep.py`](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_06_symbolic_ode_sweep.py) | General ODE API: live Duffing phase-space animation. |
 
 [Example 06](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/Examples/Example_06_symbolic_ode_sweep.py) demonstrates the general ODE API with a live
 Duffing attractor animation. The simulation stays on the GPU, with fast display and optional video export;

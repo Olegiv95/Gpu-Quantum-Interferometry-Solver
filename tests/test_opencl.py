@@ -107,6 +107,32 @@ def test_list_devices_and_backend_report(monkeypatch, capsys):
 
 @pytest.mark.opencl
 @pytest.mark.skipif(not _opencl_available(), reason="no OpenCL device or pyopencl")
+def test_calibration_report_and_switch(monkeypatch, capsys):
+    import gqis
+    from gqis import odesolve_2D
+    import gqis.solver as core
+
+    x, v, w = sp.symbols("x v w", real=True)
+
+    def solve():
+        return odesolve_2D([v, -w**2 * x], [x, v], [1.0, 0.0], np.linspace(0.0, 4 * np.pi, 33),
+                           var_arrays={w: np.linspace(0.9, 1.1, 8)}, solver_frequency=1.0,
+                           calibrate_timesteps=True, backend="opencl", device=0)
+
+    monkeypatch.setattr(core, "_TIMESTEP_CALIBRATION_CACHE", {})
+    solve()
+    printed = capsys.readouterr().out
+    assert "GQIS calibrate_timesteps:" in printed and "per period" in printed and "dt " in printed
+    solve()  # the stored step is reused: no new report
+    assert "calibrate_timesteps" not in capsys.readouterr().out
+    monkeypatch.setattr(core, "_TIMESTEP_CALIBRATION_CACHE", {})
+    monkeypatch.setattr(gqis, "report_calibration", False)
+    solve()
+    assert "calibrate_timesteps" not in capsys.readouterr().out
+
+
+@pytest.mark.opencl
+@pytest.mark.skipif(not _opencl_available(), reason="no OpenCL device or pyopencl")
 @pytest.mark.parametrize("solver", ("rk4", "lserk4", "lserk4f", "dp5", "ab5", "anas5", "tsit5",
                                     "alshina6", "dop853", "tsit5a"))
 def test_opencl_pi_rotation(solver):

@@ -86,8 +86,9 @@ These five positional arguments are required.
 | `rho0_var_arrays` | `dict[Symbol, 1D array]` | Sweep values for symbols used only in the symbolic `rho0` matrix. They are merged with `var_arrays`; the total remains limited to two sweep axes. |
 | `rho0_values` | numeric array or `None` | Alternative to symbolic `rho0`: one explicit reduced initial state per simulation point. Shape is `(num_X, N*N-1)` for one sweep axis or `(num_X, num_Y, N*N-1)` for two axes. Values can change without recompilation. Cannot be combined with `rho0`. |
 | `t_in` | `0.0` | Absolute initial time of the supplied state. Drive evaluations and returned trace times include this offset. |
-| `output_mode` | `"mean"` | `"mean"` averages the expectation value over the solver steps after the warmup; `"final"` returns the expectation value at the final time; `"final_rho"` returns the final reduced real density vector in the ordering described under `build_independent_rho`. |
+| `output_mode` | `"mean"` | `"mean"` averages the expectation value over time after the warmup (see `mean_interpolation`); `"final"` returns the expectation value at the final time; `"final_rho"` returns the final reduced real density vector in the ordering described under `build_independent_rho`. |
 | `warmup_time` | `0.0` | Initial fraction of time excluded from the time average, in `[0, 1]`. This can suppress transient dependence on the initial state without shortening the simulated evolution. A value of `1` leaves no averaging window and returns the final expectation value. |
+| `mean_interpolation` | `"cubic_hermite"` | Interpolation of the solution between steps for `mean` outputs: `"cubic_hermite"`, `"linear"` or `"piecewise_constant"`; see [time average](#time-average-mean_interpolation). |
 | `return_time_trace` | `False` | Also return sampled expectation values and their absolute times. Samples begin at `t=t_in+dt`, after the first integration step. |
 | `time_trace_every` | `None` | Store one trace value every specified number of solver steps. With stride `k`, stored times are `dt`, `(k+1)*dt`, `(2k+1)*dt`, and so on. Mutually exclusive with `time_trace_samples_per_period`. |
 | `time_trace_samples_per_period` | `None` | Number of trace samples to store per drive period (approximate). Requires `solver_samples_per_period`; the integer stride is `max(1, round(solver_samples_per_period / time_trace_samples_per_period))`. |
@@ -186,15 +187,15 @@ Set `t_in` to the absolute time of the initial state; the interval ends at `t_in
 | Option | Returned data |
 | --- | --- |
 | `output_mode="final"` (default) | Final real state, shape `(nx, ny, nstate)` |
-| `output_mode="mean"` | Average real state over step endpoints, same shape |
+| `output_mode="mean"` | Time-averaged real state (see [time average](#time-average-mean_interpolation)), same shape |
 | `observable=expression` | Instead return a scalar observable, shape `(nx, ny)`, complex dtype |
 | `return_time_trace=True` | Return `(result, trace, trace_times)`; traces add a sample axis before the state axis |
 
 Unused sweep axes have length one. `time_trace_every=k` samples at `t_in + dt`, `t_in + (k+1)*dt`, etc.;
 the trace does not include the initial state, and it includes the final time only if the final step falls on
 this sampling pattern.
-With an observable, the trace has shape `(nx, ny, nsamples)`. `warmup_time` is the fraction
-of integration steps discarded from the mean, not a duration; it does not trim traces.
+With an observable, the trace has shape `(nx, ny, nsamples)`. `warmup_time` is the initial fraction of the
+simulated time excluded from the mean, as in `mesolve_2D`; it does not trim traces.
 At `warmup_time=1`, the mean falls back to the final result. `return_timing_info=True`
 appends a timing dictionary to the return values, as for `mesolve_2D`.
 
@@ -214,7 +215,7 @@ yourself; compare methods when you need lower runtime at your target accuracy.
 | Parameter | Type/default | Meaning |
 | --- | --- | --- |
 | `solver` | `"rk4"` | CUDA integrator: `"rk4"`, `"lserk4"`, `"lserk4f"`, `"dp5"`, `"ab5"`, `"anas5"`, `"tsit5"`, `"alshina6"`, `"dop853"`, or `"tsit5a"` with adaptive step size; see [available solvers](#available-solvers). Only the selected solver body is inserted into the generated CUDA source. |
-| `solver_frequency` | `None` | Non-negative angular frequency `w` for fixed-step `"anas5"`. Before launch, its fitted coefficient is calculated from `v = w*dt` and then remains constant throughout the kernel. Anas5 defaults to `w=1` when omitted; supply the dominant frequency for meaningful fitted behavior. Other solvers ignore it. |
+| `solver_frequency` | `None` | Non-negative angular frequency `w` for fixed-step `"anas5"`. Before launch, its fitted coefficient is calculated from `v = w*dt` and then remains constant throughout the kernel. Anas5 defaults to `w=1` when omitted; supply the dominant frequency for meaningful fitted behavior. Other solvers ignore it; with `calibrate_timesteps`, it also gives the calibrated steps per period of `2*pi/w` in the printed report. |
 | `adaptive_options` | `None` | Settings dictionary of `"tsit5a"`; see [adaptive step size](#adaptive-step-size-tsit5a). |
 | `fp64` | `False` | Use 64-bit floating-point (FP64) state, sweep arrays, constants, generated math, and output instead of the faster 32-bit floating-point (FP32) path. |
 | `calibrate_timesteps` | `None` | `True` or a settings dictionary chooses one uniform time step before the run; see [automatic time-step calibration](#automatic-time-step-calibration). |
@@ -237,7 +238,7 @@ static terms, and drive values; NVRTC may further scalarize or reuse them.
 | General high-order | `dop853` — Dormand-Prince 8(5,3) main formula | 8 | 12 | 6 | Coarser time grids at the same accuracy. | More stages and work vectors; roundoff can limit gains at fine steps. |
 | Periodic fitted | `anas5` — frequency-fitted Anas5(w) | 4 generally, 5 for accurate `w` | 6 | 5 | Reduced phase error when the dominant frequency is known. | Loses fifth-order fitting when `w` is inaccurate or the signal is broadband. |
 | Multistep | `ab5` — Adams-Bashforth 5 | 5 | 1 after startup | 7 during RK4 startup, then 5 | Very low RHS cost per step after startup on smooth trajectories. | Smaller stability region, startup cost, and storage of previous derivatives. |
-| Adaptive step size | `tsit5a` — Tsitouras 5(4) with its embedded error estimate | 5 | 6 (+6 per rejected step) | 7 | Each system takes its own steps between the `tlist` output points. | GPU threads run in groups of 32 (warps), and each group runs as many steps as its slowest parameter point; two more work vectors than `tsit5`. |
+| Adaptive step size | `tsit5a` — Tsitouras 5(4) with its embedded error estimate | 5 | 6 (+6 per rejected step) | 7 | Each system takes its own steps, independent of the `tlist` spacing unless a time trace is requested. | GPU threads run in groups of 32 (warps), and each group runs as many steps as its slowest parameter point; two more work vectors than `tsit5`. |
 
 All methods except `tsit5a` use the uniform `dt` supplied by `tlist` and reconstruct base time from the
 integer step index rather than accumulating `t += dt`. Alshina6 and DOP853 add each stage derivative to the later stages as soon as it is calculated, so its
@@ -250,19 +251,42 @@ depends on the method and the time step for the two- and four-level examples.
 
 #### Adaptive Step Size: `tsit5a`
 
-With `solver="tsit5a"`, `tlist` gives only the output times: every parameter point chooses its own steps
-between them, and `mean` outputs integrate over those steps with the trapezoidal rule. Its settings are passed
-as `adaptive_options=dict(...)`. Without `calibrate_timesteps`, the step tolerances below are used as given;
-with it, they are calibrated, see [automatic time-step calibration](#automatic-time-step-calibration).
-A step never crosses an output time, so the `tlist` spacing is the largest step. Calibration keeps `tlist`; for
-`mean` output of a slowly varying solution the average can need a finer `tlist` than the tolerances alone suggest.
+With `solver="tsit5a"`, every parameter point chooses its own steps from the step tolerances. Without a time
+trace, the steps cross the `tlist` output times and stop exactly only at the end of the warmup (`warmup_time`)
+and at the final time; `tlist` then sets only these times. With `return_time_trace=True`, every output time of
+`tlist` ends a step (trace values are not interpolated), so the `tlist` spacing is the largest step. `mean`
+outputs integrate over the accepted steps; see [time average](#time-average-mean_interpolation). Its settings
+are passed as `adaptive_options=dict(...)`. Without `calibrate_timesteps`, the step tolerances below are used as
+given; with it, they are calibrated, see [automatic time-step calibration](#automatic-time-step-calibration).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `step_rtol`, `step_atol` | `1e-5` | Relative and absolute error tolerances of one step. The error of the final result is larger than these values. |
-| `max_substeps` | `64` | Largest number of steps, accepted and rejected, between two output times; exceeding it gives a non-finite result. |
+| `max_substeps` | `64` | Largest number of steps, accepted and rejected, per `tlist` interval. Without a time trace it is an average over the warmup and over the averaging time. Exceeding it gives a non-finite result. |
 | `fp64_time` | `True` | Keep the time variable in FP64. |
 | `count_steps` | `False` | Add the accepted and rejected step counts of every parameter point to the timing dictionary as `adaptive_steps`. |
+
+### Time Average: `mean_interpolation`
+
+`mean` outputs average over time from the end of the warmup to the final time. With
+`mean_interpolation="cubic_hermite"` (default), the solution is interpolated between steps by the cubic that
+matches its values and time derivatives at both ends of a step. Each step of length `h` then adds the integral
+`h/2 (y0 + y1) + h^2/12 (f0 - f1)` (the end-corrected trapezoidal rule), where `y0` and `y1` are the state or
+observable at the start and end of the step and `f0` and `f1` their time derivatives. For an observable, its
+rate of change is derived from the observable expression; an explicit time dependence of the observable is not
+included in this correction.
+
+`mean_interpolation="linear"` interpolates linearly between steps, which is the trapezoidal rule
+`h/2 (y0 + y1)`; it needs no derivatives.
+
+`mean_interpolation="piecewise_constant"` holds the value at the end of each step over the step, which is the
+rectangle rule `h y1`.
+
+The error of the mean decreases as `h^4` with `"cubic_hermite"`, `h^2` with `"linear"` and `h` with
+`"piecewise_constant"`.
+
+Before version 0.4.0, fixed-step solvers averaged with `"piecewise_constant"` and `tsit5a` with `"linear"`;
+select these to reproduce earlier results.
 
 ### Automatic Time-Step Calibration
 
@@ -282,9 +306,8 @@ stored and reused by later calls with the same model and settings.
 The exact result is unknown, so the error of a run with `M` steps is estimated from its change against the
 run with `2M` steps: `|r_M - r_2M| * 2**p / (2**p - 1)` at every test point, before the RMS and maximum
 are taken. The finer run still has `1/2**p` of the error, so the change alone would understate it; the
-factor corrects for this. `p` is the order of the method (factor 16/15 for RK4). For the mean output of
-fixed-step solvers `p = 1` (factor 2), because the average over the step endpoints converges at first
-order. In the search between two step counts, each candidate `M` is compared with the finest run `M_ref`,
+factor corrects for this. `p` is the order of the method (factor 16/15 for RK4); for `mean` outputs see
+below. In the search between two step counts, each candidate `M` is compared with the finest run `M_ref`,
 with the factor `1 / (1 - (M / M_ref)**p)`.
 
 With `solver="tsit5a"` the same search refines the step tolerances instead of the step count: starting from
@@ -314,16 +337,21 @@ as proportional to the tolerance (`p = 1` with a refinement factor of 10, so the
 - **Short intervals:** the test measures the error of the calculated interval only. For short continuation
   chunks, calibrate once over a longer interval first, as in
   [Example 06](Examples/Example_06_symbolic_ode_sweep.py).
-- **Mean output:** with a fixed step size the mean is an average over the step endpoints, which converges
-  at first order in the step size; the error estimate therefore uses `p = 1` for it. With `tsit5a` the mean is a trapezoidal
-  average over the accepted steps. When the solution is smooth and `tlist` is coarse, the steps reach the
-  output interval and this quadrature error no longer decreases with the tolerance; use a finer `tlist`.
+- **Mean output:** the error estimate uses the convergence order of the mean
+  ([time average](#time-average-mean_interpolation)): 4 with `mean_interpolation="cubic_hermite"`, at most the
+  method order (3 for `lserk4` and `lserk4f`, which take the final-time slope from the start of the last step),
+  2 with `"linear"` and 1 (factor 2) with `"piecewise_constant"`. With `tsit5a` the error of the mean follows the
+  step tolerance, not the `tlist` spacing.
 - **Time traces:** only the result is tested, not the trace. With a fixed step size the step count stays a
   power-of-two multiple of the `tlist` grid, and the trace keeps the sample times of `tlist`. With `tsit5a`
   the trace is at the `tlist` output times anyway.
-- **Reporting:** `timings=True` prints a one-line calibration summary; with `return_timing_info=True` the
-  timing dictionary reports the used step count (or, for `tsit5a`, `step_tol`, `step_rtol` and `step_atol`)
-  under `"timestep_calibration"`.
+- **Reporting:** after a successful calibration GQIS prints one line with the chosen step count and `dt`, and
+  the steps per drive period when `solver_frequency` gives the drive frequency, e.g.
+  `GQIS calibrate_timesteps: 12916 steps, dt 0.0128, 430.5 per period (converged); ...`; with `tsit5a` it shows
+  the step tolerance. A reused step prints nothing, `timings=True` also prints the line when the limits are not
+  reached, and `gqis.report_calibration = False` switches it off. With `return_timing_info=True` the timing
+  dictionary reports the used step count (or, for `tsit5a`, `step_tol`, `step_rtol` and `step_atol`) under
+  `"timestep_calibration"`.
 
 ## Compiling The ODE Once
 
@@ -449,7 +477,7 @@ Options that are not set keep their defaults.
 | --- | --- |
 | `consts` | `const_values`, `runtime_consts`, `keep_symbolic_consts`, `auto_runtime_consts` |
 | `initial` | `rho0`, `rho0_var_arrays`, `rho0_values` (Lindblad); `y0_values` (ODE); `t_in` |
-| `output` | `warmup_time`, `return_time_trace`, `time_trace_every`, `time_trace_samples_per_period`, `solver_samples_per_period`, `return_device` |
+| `output` | `warmup_time`, `mean_interpolation`, `return_time_trace`, `time_trace_every`, `time_trace_samples_per_period`, `solver_samples_per_period`, `return_device` |
 | `solver_options` | `solver`, `fp64`, `solver_frequency`, `adaptive_options` |
 | `codegen` | `RHSreuse`, `kernel_template_file`, `unroll`, `pre_expand`, `collect_rho`, `factor_terms`, `cse_batch_size`, `cse_simplify`, `hoist_rho_independent`, `symbolic_workers`, `max_symbolic_workers`, `nvrtc_options` |
 | `diagnostics` | `timings`, `return_timing_info`, `Actual_Kernel_Save`, `beep_on_error`, `ignore_non_finite_output` |
@@ -480,15 +508,15 @@ unknown names and conflicting values raise `ValueError`. Model inputs, `var_arra
 
 | Parameter | Type/default | Meaning |
 | --- | --- | --- |
-| `backend` | `"auto"` | `"auto"` uses CUDA when CuPy finds a CUDA device and otherwise OpenCL; `"cuda"` or `"opencl"` selects one. The backend and device used are printed once per setting (switch off with `gqis.report_backend = False`). Without either, the call raises an error. |
+| `backend` | `"auto"` | `"auto"` uses CUDA when CuPy finds a CUDA device and otherwise OpenCL; `"cuda"` or `"opencl"` selects one. The backend and device used are printed once per setting (switch off with `gqis.report_backend = False`). If no backend is available, the call raises an error. |
 | `device` | `None` | `None` selects the fastest device: for CUDA the current CuPy device (device 0, the fastest, by default), for OpenCL the device with the largest estimate of compute units x clock x vector width. `"GPU"` or `"CPU"` selects the fastest device of that type (`"CPU"` only through OpenCL). An integer selects by index, another string by part of the name, e.g. `"RTX"`; AMD GPUs appear under chip codes such as `"gfx1036"`. `gqis.list_devices()` (in Python) or `gqis-check` (in a terminal) lists the devices. With `"auto"`, a name that matches no CUDA device is looked up among the OpenCL devices. |
 
 Both backends run the same generated kernel: for OpenCL, GQIS translates the CUDA source to OpenCL C and
 compiles it with the device driver. On the same GPU, results and calculation times are almost the same; see the
 [CUDA and OpenCL comparison](BENCHMARKS.md#cuda-and-opencl) for measured times, differences and repeatability.
 
-OpenCL needs `pyopencl` (`pip install gqis[opencl]`) and an OpenCL driver: NVIDIA, AMD and Intel GPU
-drivers include one; CPUs need a CPU runtime (e.g. Intel's, which also runs on AMD CPUs). If the buffers exceed
+OpenCL needs `pyopencl` (`pip install gqis[opencl]`) and an OpenCL driver for the device; see the
+[installation guide](INSTALLATION_TEST.md#opencl-backend-any-gpu-or-cpu). If the buffers exceed
 the memory of the device or its single-buffer limit (NVIDIA OpenCL: a quarter of the GPU memory), the sweep is
 split into several launches automatically. `nvrtc_options` applies to CUDA only, and `fp64=True` (or
 `tsit5a` with its default `fp64_time=True`) needs a device with FP64 support.
@@ -509,7 +537,7 @@ together with the drive at each solver stage, and combinations of runtime consta
 
 | Parameter | Type/default | Meaning |
 | --- | --- | --- |
-| `timings` | `False` | `True` or `"compact"` prints one line: preparation, GPU (OpenCL: the device name) and total time, and whether the generated ODE and kernel were reused. `"full"` prints every preparation stage on its own line. |
+| `timings` | `False` | `True` or `"compact"` prints one line: preparation, calculation (labelled "GPU" with CUDA, "OpenCL (device name)" with OpenCL) and total time, and whether the generated ODE and kernel were reused. `"full"` prints every preparation stage on its own line. |
 | `return_timing_info` | `False` | Append a timing dictionary to the returned values, without console output. |
 | `beep_on_error` | `False` | Play a best-effort notification before raising for non-finite output. |
 | `ignore_non_finite_output` | `False` | Return not-a-number (NaN) or infinite (Inf) output instead of raising. Useful for accuracy sweeps that also record unstable working points. |
@@ -543,7 +571,7 @@ mesolve_2D(
     cse_batch_size=None, cse_simplify=False,
     hoist_rho_independent=True, symbolic_workers="auto",
     max_symbolic_workers=None, nvrtc_options=(), timings=False,
-    return_timing_info=False, warmup_time=0.0, rho0=None,
+    return_timing_info=False, warmup_time=0.0, mean_interpolation="cubic_hermite", rho0=None,
     rho0_var_arrays=None, rho0_values=None, return_time_trace=False,
     time_trace_every=None, time_trace_samples_per_period=None,
     solver_samples_per_period=None, Actual_Kernel_Save=False,

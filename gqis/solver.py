@@ -750,11 +750,13 @@ def _symbol_pattern(name):
     return re.compile(r"(?<![0-9A-Za-z_])" + re.escape(name) + r"(?![0-9A-Za-z_])")
 
 
-def _emit_cuda_ode_code(plan):
+def _emit_cuda_ode_code(plan, with_rate=False):
     """Print an ``_optimize_ode_rhs`` plan as CUDA code fragments.
 
     Returns ``(static_lines, drive_lines, drive_alias_lines, drho_lines, mean_line,
     final_line, static_syms, drive_syms, hoisted_syms)`` for the CUDA kernel template.
+    ``with_rate=True`` appends ``rate_line``: the rate of change of the observable along the
+    state derivative ``dydt[i]`` (used by the cubic Hermite time average of tsit5a).
     """
     drho_lines = _print_cse_blocks(plan["blocks"])
     drive_syms = list(plan["drive_plan"][0])
@@ -798,6 +800,12 @@ def _emit_cuda_ode_code(plan):
     mean_im = my_ccode(plan["mean_exprs"][1])
     mean_line = f"avg.x += {mean_re}; avg.y += {mean_im};"
     final_line = f"avg.x = {mean_re}; avg.y = {mean_im};"
+    # d(observable)/dt along the state derivative: sum_i d(obs)/d(rho[i]) * dydt[i].
+    states = sorted({s for e in plan["mean_exprs"] for s in e.free_symbols
+                     if re.fullmatch(r"rho\[\d+\]", str(s))}, key=lambda s: int(str(s)[4:-1]))
+    rates = [sp.Add(*(sp.diff(e, s) * sp.Symbol("dydt" + str(s)[3:], real=True) for s in states))
+             for e in plan["mean_exprs"]]
+    rate_line = f"avg.x = {my_ccode(rates[0])}; avg.y = {my_ccode(rates[1])};"
 
     # Replace Drive/static symbols and hoisted temporaries, then runtime constants
     # (Const_arr[idx]), in the RHS/mean with array accesses.
@@ -810,14 +818,16 @@ def _emit_cuda_ode_code(plan):
         drive_lines = [pat.sub(repl, line) for line in drive_lines]
         mean_line = pat.sub(repl, mean_line)
         final_line = pat.sub(repl, final_line)
+        rate_line = pat.sub(repl, rate_line)
 
     # Apply float/sinf/cosf/etc normalizations.
     static_lines = tidy_c_lines(static_lines) if static_lines else []
     drive_lines = tidy_c_lines(drive_lines) if drive_lines else []
     drho_lines = tidy_c_lines(drho_lines) if drho_lines else []
     # compute_drho needs no alias lines (they are merged into compute_drives).
-    return (static_lines, drive_lines, [], drho_lines, mean_line, final_line,
-            static_syms, drive_syms, hoisted_syms)
+    result = (static_lines, drive_lines, [], drho_lines, mean_line, final_line,
+              static_syms, drive_syms, hoisted_syms)
+    return result + (rate_line,) if with_rate else result
 
 
 def cse_emit_c_lines(drho_exprs, rho_syms, *, batch_size=None, do_simplify=True,
@@ -1124,7 +1134,8 @@ def _timestep_calibration_key(args, settings):
         adaptive = (atol / rtol if rtol > 0.0 else np.inf, int(options["max_substeps"]),
                     bool(options["fp64_time"]), settings["min_step_tol"])
     return ("timestep_calibration_v3", *model, sweep_symbols, solver, adaptive,
-            bool(args["fp64"]), args["output_mode"], float(args["warmup_time"]), args["_ode_size"],
+            bool(args["fp64"]), args["output_mode"], float(args["warmup_time"]), args["mean_interpolation"],
+            args["_ode_size"],
             *(settings[name] for name in ("rms_atol", "rms_rtol", "max_atol", "max_rtol",
                                           "sample_stride", "max_steps", "bisection_steps",
                                           "full_grid_bisection")))
@@ -1212,10 +1223,15 @@ def _calibrate_timestep(args, settings, base_steps, duration):
         factor, order = 10.0, 1
         base, x_limit, label = 1.0 / _step_tolerance(args), 1.0 / settings["min_step_tol"], "step_tol"
     else:
-        # The mean is a right-endpoint average over the steps: first order in the step size,
-        # whatever the order of the method, so its error estimate uses order 1.
+        # The mean converges at fourth order with cubic Hermite interpolation (at most the method order) and
+        # at first order with the right-endpoint average of "piecewise_constant", whatever the method.
         mean = args.get("output_mode") in ("mean", "mean_state") and float(args.get("warmup_time", 0.0)) < 1.0
-        factor, order = 2, (1 if mean else get_solver_spec(args["solver"]).order)
+        order = get_solver_spec(args["solver"]).order
+        if mean:
+            spec = get_solver_spec(args["solver"])
+            interpolation = args.get("mean_interpolation", "cubic_hermite")
+            order = {"cubic_hermite": min(order, spec.mean_order), "linear": min(order, 2)}.get(interpolation, 1)
+        factor = 2
         base, x_limit, label = base_steps, settings["max_steps"], "steps"
 
     def value(x):
@@ -1415,10 +1431,16 @@ def _solve_with_timestep_calibration(args):
         start_text = f"{base_steps} steps"
         chosen_text = f"{chosen} steps"
     configure(chosen)
-    if info is not None and args["timings"]:
+    from . import report_calibration
+    if info is not None and (args["timings"] or (report_calibration and info["status"] == "converged")):
         tested = info["tested"]
         last = f"; last RMS/max change {tested[-1]['rms']:.2e}/{tested[-1]['max']:.2e}" if tested else ""
-        print(f"calibrate_timesteps: {chosen_text} ({info['status']}), tested from "
+        if not adaptive:
+            frequency = args.get("solver_frequency")
+            per_period = (f", {chosen * 2.0 * np.pi / (float(frequency) * duration):.4g} per period"
+                          if frequency else "")
+            chosen_text = f"{chosen} steps, dt {duration / chosen:.4g}{per_period}"
+        print(f"GQIS calibrate_timesteps: {chosen_text} ({info['status']}); tested from "
               f"{start_text} on {info['test_grid'][0]}x{info['test_grid'][1]} points in "
               f"{info['calibration_s']:.2f}s{last}")
 
@@ -1776,7 +1798,7 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
         return compiled.emitted[key], 0.0, False
     start = time.time()
     (static_lines, drive_lines, _alias_lines, drho_lines, mean_line, final_line,
-     static_syms, drive_syms, hoisted_syms) = _emit_cuda_ode_code(compiled.plan)
+     static_syms, drive_syms, hoisted_syms, rate_line) = _emit_cuda_ode_code(compiled.plan, with_rate=True)
     state_size, rho0_exprs = compiled.state_size, compiled.rho0_exprs
     if uses_rho0_values:
         init_lines = [f"rho[{i}] = Rho0_arr[(size_t)result_idx * N + {i}];"
@@ -1792,7 +1814,7 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
             init_lines = [pat.sub(f"Const_arr[{idx}]", line) for line in init_lines]
         init_lines = tidy_c_lines(init_lines)
         used_const_indices = _collect_used_const_indices(init_lines, static_lines, drive_lines,
-                                                         drho_lines, mean_line, final_line)
+                                                         drho_lines, mean_line, final_line, rate_line)
         if used_const_indices:
             full_idx = list(range(len(compiled.runtime_const_syms)))
             if used_const_indices != full_idx:
@@ -1803,11 +1825,12 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
                 drho_lines = [_remap_const_indices(line, idx_map) for line in drho_lines]
                 mean_line = _remap_const_indices(mean_line, idx_map)
                 final_line = _remap_const_indices(final_line, idx_map)
+                rate_line = _remap_const_indices(rate_line, idx_map)
     else:
         init_lines = tidy_c_lines(init_lines)
     fragments = {"static_lines": tuple(static_lines), "drive_lines": tuple(drive_lines),
                  "drho_lines": tuple(drho_lines), "mean_line": mean_line,
-                 "final_line": final_line, "static_syms": tuple(static_syms),
+                 "final_line": final_line, "rate_line": rate_line, "static_syms": tuple(static_syms),
                  "drive_syms": tuple(drive_syms), "hoisted_syms": tuple(hoisted_syms),
                  "init_lines": tuple(init_lines), "used_const_indices": tuple(used_const_indices)}
     if reuse:
@@ -1841,7 +1864,7 @@ def mesolve_2D(H, Drive=None, Col_Ops=None, mean_operator=None, tlist=None,
                cse_batch_size=None, cse_simplify=False, hoist_rho_independent=True,
                symbolic_workers="auto", max_symbolic_workers=None,
                nvrtc_options=(), timings=False, return_timing_info=False, warmup_time=0.0,
-               rho0=None, rho0_var_arrays=None, rho0_values=None,
+               mean_interpolation="cubic_hermite", rho0=None, rho0_var_arrays=None, rho0_values=None,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
@@ -1869,7 +1892,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                cse_batch_size=None, cse_simplify=False, hoist_rho_independent=True,
                symbolic_workers="auto", max_symbolic_workers=None,
                nvrtc_options=(), timings=False, return_timing_info=False, warmup_time=0.0,
-               rho0=None, rho0_var_arrays=None, rho0_values=None,
+               mean_interpolation="cubic_hermite", rho0=None, rho0_var_arrays=None, rho0_values=None,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
@@ -1932,7 +1955,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             Anas5(w) is frequency-fitted for a known dominant frequency; AB5 is
             a low-RHS-cost multistep method with a smaller stability region.
             These use the supplied uniform time step. ``tsit5a`` adapts its step
-            between the ``tlist`` output times (see ``adaptive_options``).
+            size (see ``adaptive_options``).
         solver_frequency: Non-negative angular-frequency estimate used by the
             fixed-step Anas5(w) method. Its coefficient is computed from
             ``solver_frequency * dt`` before launch and remains constant during
@@ -1942,12 +1965,13 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             error for other solvers). Keys and defaults in
             ``gqis.cuda_solvers.TSIT5A_DEFAULTS``: ``step_rtol``/``step_atol`` (1e-5, per-step
             local error tolerances, much stricter than the accuracy of the final result),
-            ``max_substeps`` (64 accepted + rejected steps per output interval; exceeding it gives
+            ``max_substeps`` (64 accepted + rejected steps per output interval on average; exceeding it gives
             a non-finite result), ``fp64_time`` (True: time kept in FP64 and converted to FP32
             only for the drive) and ``count_steps`` (False; True adds per-system accepted and
-            rejected step counts to the timing info as ``adaptive_steps``). With tsit5a,
-            ``tlist`` sets the output points: steps adapt inside each interval and end on them,
-            and ``mean`` outputs are averaged over the adaptive steps weighted by their length.
+            rejected step counts to the timing info as ``adaptive_steps``). With tsit5a, steps
+            cross the ``tlist`` output times and end exactly at the warmup end and the final time;
+            with a time trace they end on every output time. ``mean`` outputs integrate over the
+            accepted steps with the cubic Hermite rule.
         unroll: If True, add ``#pragma unroll`` to solver vector loops. False
             leaves unrolling to NVRTC, which is the default for safer register
             use as the Hilbert-space dimension grows.
@@ -1967,6 +1991,10 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         warmup_time: Initial fraction [0, 1] of time excluded from the time
             average. This suppresses transient dependence on the initial state;
             it does not shorten the simulated evolution.
+        mean_interpolation: Interpolation between steps for "mean" outputs: "cubic_hermite"
+            (default; values and time derivatives at both step ends, fourth order), "linear"
+            (trapezoidal rule, second order) or "piecewise_constant" (value at the end of each step,
+            first order). Before 0.4.0, fixed-step solvers used "piecewise_constant" and tsit5a "linear".
         rho0: Optional ``N x N`` symbolic initial density matrix or reduced rho
             vector with ``N*N - 1`` real components.
             It may contain symbols swept through ``var_arrays`` or
@@ -2097,7 +2125,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     uniform_dt_host = float((tlist_host[-1] - tlist_host[0]) / (num_t_host - 1))
     solver_spec = get_solver_spec(solver, frequency=solver_frequency,
                                   step_size=uniform_dt_host, adaptive_options=adaptive_options,
-                                  fp64=fp64)
+                                  fp64=fp64, output_cap=bool(return_time_trace))
     if not np.isclose(tlist_host[0], 0.0, rtol=0.0, atol=storage_tolerance):
         raise ValueError("tlist must begin at zero; the CUDA kernel derives stage times from the "
                          "step index.")
@@ -2110,6 +2138,8 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     warmup_time = float(warmup_time)
     if warmup_time < 0.0 or warmup_time > 1.0:
         raise ValueError("warmup_time must be within [0, 1].")
+    if mean_interpolation not in ("cubic_hermite", "linear", "piecewise_constant"):
+        raise ValueError("mean_interpolation must be 'cubic_hermite', 'linear' or 'piecewise_constant'.")
     warmup_steps_host = int(np.floor(warmup_time * num_steps_host))
     if warmup_time >= 1.0:
         warmup_steps_host = num_steps_host
@@ -2185,7 +2215,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     template_mtime = (os.path.getmtime(kernel_template_file)
                       if os.path.exists(kernel_template_file) else None)
     cache_key = (
-        "kernel_v9", compiled.cache_key, bool(uses_rho0_values), effective_output_mode,
+        "kernel_v11", compiled.cache_key, bool(uses_rho0_values), effective_output_mode, mean_interpolation,
         warmup_steps_host, solver_spec.name, bool(unroll), bool(fp64),
         solver_spec.source if solver_spec.name == "tsit5a" else "",  # adaptive_options variant
         return_time_trace, _state_trace, kernel_template_file, template_mtime,
@@ -2284,27 +2314,122 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                             f"({scalar_type})(num_steps - warmup_steps);\n"
                             "            results[result_idx].x = avg.x * inv_t;\n"
                             "            results[result_idx].y = avg.y * inv_t;")
+        hermite = mean_interpolation == "cubic_hermite" and effective_output_mode in {"mean", "mean_state"}
+
+        def rate_line_for(derivative):
+            """Observable rate of change along the state derivative stored in ``derivative``."""
+            return (fragments["rate_line"].replace("Drive_arr[", "Drive[").replace("Static_arr[", "Static[")
+                    .replace("dydt[", f"{derivative}["))
+
+        def correction(derivative, weight, sign, state=True):
+            """Add sign * (1/2 y [if state] + weight * f [if derivative]) to the mean."""
+            if effective_output_mode == "mean":
+                lines, terms = "", []
+                if state:
+                    lines += "float2 end_obs; " + final_line_kernel.replace("avg.", "end_obs.") + " "
+                    terms.append(("0.5f", "end_obs"))
+                if derivative:
+                    lines += ("float2 end_rate; "
+                              + rate_line_for(derivative).replace("avg.", "end_rate.") + " ")
+                    terms.append((weight, "end_rate"))
+                for part in ("x", "y"):
+                    value = " + ".join(f"{w} * {name}.{part}" for w, name in terms)
+                    lines += f"avg.{part} = fmaf({sign}, {value}, avg.{part}); "
+            else:
+                terms = ((["0.5f * rho[i]"] if state else [])
+                         + ([f"{weight} * {derivative}[i]"] if derivative else []))
+                lines = (f"for (int i=0; i<N; ++i) state_avg[i] = "
+                         f"fmaf({sign}, {' + '.join(terms)}, state_avg[i]); ")
+            return "{ " + lines + "}"
+
+        mean_start_out = ""
+        hooks = {"STEP_END_HOOK": "", "STAGE0_HOOK": ""}
+        if hermite and solver_spec.name != "tsit5a":
+            # Cubic Hermite rule with a uniform step: the interior terms telescope, leaving the
+            # right-endpoint sum plus end corrections (1/2 y + dt/12 f) at the window start and minus
+            # the same at the final time. f comes from derivatives the solver already calculates, so
+            # no RHS call is added to the kernel (extra code near the register limit can raise spill):
+            # #STEP_END_HOOK:array# follows the solver's f(y) at the end of a step (also evaluated after
+            # the last step here); #STAGE0_HOOK:array# follows the first-stage f(y) of LSERK4/LSERK4F,
+            # whose final-time slope is then taken at the start of the last step (third order).
+
+            if "#STAGE0_HOOK:" in kernel_code:
+                derivative = re.search(r"#STAGE0_HOOK:(\w+)#", kernel_code).group(1)
+                weight = "1.0f / 12.0f" if derivative == "residual" else "dt / 12.0f"  # lserk4f: dt * f
+                hooks["STAGE0_HOOK"] = (
+                    f"if (step == warmup_steps) {correction(derivative, weight, '1.0f')}\n"
+                    "                if (step == num_steps - 1) "
+                    f"{correction(derivative, weight, '-1.0f', state=False)}")
+                mean_line_out += f"\n                if (step == num_steps - 1) {correction('', '', '-1.0f')}"
+            else:
+                kernel_code = kernel_code.replace("if (step + 1 < num_steps)",
+                                                  "if (true)  // f also after the last step")
+                if warmup_steps_host == 0:
+                    condition, sign = "step == num_steps - 1", "-1.0f"
+                    mean_start_out = correction(solver_spec.initial_derivative, "dt / 12.0f", "1.0f")
+                else:
+                    condition = "step == warmup_steps - 1 || step == num_steps - 1"
+                    sign = "(step == num_steps - 1 ? -1.0f : 1.0f)"
+                # @ARRAY@: the array named by the hook (it differs between the AB5 history slots).
+                hooks["STEP_END_HOOK"] = f"if ({condition}) " + correction("@ARRAY@", "dt / 12.0f", sign)
+        elif (mean_interpolation == "linear" and solver_spec.name != "tsit5a"
+              and effective_output_mode in {"mean", "mean_state"}):
+            # Trapezoidal rule with a uniform step: the right-endpoint sum plus 1/2 y at the window start
+            # and minus 1/2 y at the final time; no derivatives needed.
+            if warmup_steps_host == 0:
+                mean_start_out = correction("", "", "1.0f")
+                mean_line_out += f"\n                if (step == num_steps - 1) {correction('', '', '-1.0f')}"
+            else:
+                mean_line_out += ("\n                if (step == warmup_steps - 1 || step == num_steps - 1) "
+                                  + correction("", "", "(step == num_steps - 1 ? -1.0f : 1.0f)"))
+        for marker, code in hooks.items():
+            kernel_code = re.sub(rf"#{marker}:(\w+)#", lambda match: code.replace("@ARRAY@", match.group(1)),
+                                 kernel_code)
+        kernel_code = kernel_code.replace("#MEAN_START#", mean_start_out)
         adaptive_mean_init = adaptive_mean_line = ""
         if solver_spec.name == "tsit5a" and effective_output_mode in {"mean", "mean_state"}:
-            # Average inside the adaptive loop: each accepted step weighted by its length and
-            # normalized to the averaging time, so no division by the step count afterwards.
+            # Average inside the adaptive loop over each accepted step, normalized to the averaging
+            # time (no division by the step count afterwards): the cubic Hermite rule
+            # h/2 (y0 + y1) + h^2/12 (f0 - f1) with f1 = k_tmp (FSAL stage) and f0 = k_accum2 (kept k1),
+            # the trapezoidal rule ("linear") or the right-endpoint rectangle rule ("piecewise_constant").
             if effective_output_mode == "mean":
-                # obs_prev: observable at the step start (end of the previous accepted step).
+                # obs_prev, rate_prev: observable and its rate of change at the step start.
                 adaptive_mean_init = "float2 obs_prev; " + final_line_kernel.replace("avg.", "obs_prev.")
-                weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, avg.x);"
-                            " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, avg.y);")
+                if hermite:
+                    adaptive_mean_init += (" float2 rate_prev; "
+                                           + rate_line_for("k_tmp").replace("avg.", "rate_prev."))
+                    weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, "
+                                "fmaf(hermite_weight, rate_prev.x - rate.x, avg.x));"
+                                " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, "
+                                "fmaf(hermite_weight, rate_prev.y - rate.y, avg.y));")
+                elif mean_interpolation == "linear":
+                    weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, avg.x);"
+                                " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, avg.y);")
+                else:
+                    weighted = ("avg.x = fmaf(2.0f * avg_weight, obs.x, avg.x);"
+                                " avg.y = fmaf(2.0f * avg_weight, obs.y, avg.y);")
                 results_line = ("results[result_idx].x = adaptive_failed ? __int_as_float(0x7fc00000) : avg.x;\n"
                                 "            results[result_idx].y = adaptive_failed"
                                 " ? __int_as_float(0x7fc00000) : avg.y;")
             else:
-                weighted = ("for (int i=0; i<N; ++i) "
-                            "state_avg[i] = fmaf(avg_weight, rho[i] + y_prev[i], state_avg[i]);")
+                if mean_interpolation == "piecewise_constant":
+                    weighted = "for (int i=0; i<N; ++i) state_avg[i] = fmaf(2.0f * avg_weight, rho[i], state_avg[i]);"
+                else:
+                    slope_term = ("fmaf(hermite_weight, k_accum2[i] - k_tmp[i], state_avg[i])" if hermite
+                                  else "state_avg[i]")
+                    weighted = ("for (int i=0; i<N; ++i) state_avg[i] = "
+                                f"fmaf(avg_weight, rho[i] + y_prev[i], {slope_term});")
                 results_line = ("for (int i=0; i<N; ++i) results[(size_t)result_idx * N + i] = "
                                 "adaptive_failed ? __int_as_float(0x7fc00000) : state_avg[i];")
-            adaptive_mean_line = f"if (step >= warmup_steps) {{ {weighted} }}"
+            adaptive_mean_line = f"if (in_window) {{ {weighted} }}"
             if effective_output_mode == "mean":
+                rate_update = ""
+                if hermite:
+                    rate_update = " rate_prev = rate;"
+                    adaptive_mean_line = ("float2 rate; " + rate_line_for("k_tmp").replace("avg.", "rate.")
+                                          + " " + adaptive_mean_line)
                 adaptive_mean_line = ("float2 obs; " + final_line_kernel.replace("avg.", "obs.")
-                                      + f" {adaptive_mean_line} obs_prev = obs;")
+                                      + f" {adaptive_mean_line} obs_prev = obs;{rate_update}")
             mean_line_out = ""
         kernel_code = kernel_code.replace("#ADAPTIVE_MEAN_INIT#", adaptive_mean_init)
         kernel_code = kernel_code.replace("#ADAPTIVE_MEAN_LINE#", adaptive_mean_line)

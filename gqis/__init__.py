@@ -8,6 +8,7 @@ _ODE_API_NAMES = {"odesolve_2D", "compile_ode_rhs"}
 
 __version__ = "0.4.0"
 report_backend = True  # print the backend and device used (once per backend/device setting)
+report_calibration = True  # print the time step chosen by a successful calibrate_timesteps run
 
 
 def __getattr__(name: str):

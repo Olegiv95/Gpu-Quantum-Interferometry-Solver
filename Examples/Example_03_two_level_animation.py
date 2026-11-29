@@ -116,7 +116,7 @@ def gpu_time_evolution(A_list, eps_list, tlist, model, params, *, RHSreuse=True,
                         var_arrays={model["eps_sym"]: eps_list, model["A_sym"]: A_list},
                         const_values=const_values, keep_symbolic_consts="all", RHSreuse=RHSreuse,
                         warmup_time=averaging_skip_fraction, timings=timings,
-                        solver=solver, solver_frequency=float(params["w"]),  # solver_frequency: used by anas5 only
+                        solver=solver, solver_frequency=float(params["w"]),  # for anas5 and the calibration report
                         calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
                         backend=backend, device=device)  # CUDA or OpenCL and the device; printed once.
     return np.abs(np.real(np.asarray(result))).T

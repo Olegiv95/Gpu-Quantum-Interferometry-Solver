@@ -40,8 +40,9 @@ def odesolve_2D(rhs, state_symbols=None, y0=None, tlist=None, *, var_arrays=None
         an index or part of the device name, as in mesolve_2D.
     observable: Optional scalar real/complex expression. Without it, output is
         the full real state vector. With it, output is the complex observable.
-    output_mode: 'final' or 'mean' (right-endpoint average). warmup_time is the
-        discarded fraction of steps, from zero to one, as in mesolve_2D.
+    output_mode: 'final' or 'mean' (time average, see mean_interpolation in mesolve_2D).
+        warmup_time is the initial fraction of time excluded from the mean, from zero to one, as in
+        mesolve_2D.
     return_time_trace: Also return sampled states, or the selected observable.
         Returns (result, trace, trace_times); time_trace_every=k samples at
         t_in + dt, t_in + (k+1)*dt, ... . The initial state is not included in the trace.

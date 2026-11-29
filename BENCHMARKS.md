@@ -157,18 +157,18 @@ The sweep records errors and times, highlights the **coarsest tested grid passin
 save that selection for Benchmark 01/02 with `save_optimal_dividers=True`.
 The coarsest accepted grid is not necessarily the fastest measured point when timings fluctuate.
 
-Time resolution is shown as **steps per driving period**. For adaptive SciPy and QuTiP backends,
-this quantity describes requested **output intervals per period**, not internal integration steps. For the
-adaptive `gqis_tsit5a` it is the `tlist` spacing, the largest step it may take, with its default step tolerances.
-Adaptive tolerances control internal error. A dense GQIS integration grid is not required for adaptive
-output: refine adaptive tolerances and output density separately until the compared observable converges.
-Output density affects sampled averaging.
+Time resolution is shown as **steps per driving period**. For fixed-step solvers these are the integration
+steps. Adaptive solvers (SciPy, QuTiP, `gqis_tsit5a`) choose their steps from their tolerances, so for them the
+axis gives only the output points per period. SciPy and QuTiP average over these points, so their mean still
+depends on them; `gqis_tsit5a` does not, so its curve is flat. To test an adaptive solver, refine its
+tolerances.
 
 For more Benchmark 03 options, see [presets and saved runs](#reproducing-accuracy-figures),
 [calibration files](#calibration-files-and-compatibility), and [time-grid details](#time-grids-and-legacy-option-names).
 
 The saved figures below show observable error and calculation time as time resolution changes;
-the calculation times were measured in these accuracy runs.
+the calculation times were measured in these accuracy runs. The figures and times were measured before version
+0.4.0, with the mean over the step endpoints (now `mean_interpolation="piecewise_constant"`).
 
 ### Small Two-Level Grid Accuracy Scaling With Independent QuTiP Reference
 
@@ -219,6 +219,8 @@ GPU libraries, dynamiqs and Julia DiffEqGPU, for two model families:
 **Measured times.** The calculation time (solid curves) is the GPU time of one solve over the full grid. The
 total time (dotted curves) is the time of a first call: model construction, symbolic ODE generation,
 kernel compilation and that solve. Repeated calls with the same model cost only the calculation time.
+The saved results were measured before version 0.4.0, when the `mean` of fixed-step solvers averaged over the
+step endpoints and `tsit5a` ended a step at every `tlist` output time.
 
 **Accuracy.** Each solver is calibrated so that the resulting observable map has an RMS error below
 `1e-3` and a maximum error below `1e-2`, refining the time grid until the result converges, as in

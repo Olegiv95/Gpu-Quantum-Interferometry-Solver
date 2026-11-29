@@ -1065,8 +1065,8 @@ def user_settings() -> dict:
         # "abort": stop the point at the limit; "finish": let it finish (noted in the CSV) and
         # retry saved timeouts with "continue". Either way larger sizes are not started.
         "time_limit_action": "abort",
-        # gqis_tsit5a (adaptive): tlist output points per period (steps adapt between them, the
-        # average integrates over the steps) and the step cap per output interval.
+        # gqis_tsit5a (adaptive): tlist output points per period (the steps adapt freely across them and
+        # the average integrates over the steps) and the step cap per output interval (on average).
         "adaptive_output_points_per_period": 4,
         "adaptive_max_substeps": 128,
         "julia_cmd": "julia",  # Julia executable for julia_gpu_fp32_fopt

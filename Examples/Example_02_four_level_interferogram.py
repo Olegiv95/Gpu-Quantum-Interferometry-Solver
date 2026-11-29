@@ -105,7 +105,7 @@ def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, kappa,
                          timings=False,  # True prints RHS/codegen/kernel timing breakdown.
                          # Initial fraction of time excluded from the time average.
                          warmup_time=averaging_skip_fraction,
-                         solver=solver, solver_frequency=float(w),  # solver_frequency: used by anas5 only
+                         solver=solver, solver_frequency=float(w),  # for anas5 and the calibration report
                          calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
                          backend=backend, device=device)  # CUDA or OpenCL and the device; printed once.
 

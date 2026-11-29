@@ -28,8 +28,8 @@ playback speed does not change the ODE time step.
 
 The example advances the state in short blocks. `return_device=True` keeps each final state on
 the GPU, and `t_in` supplies the next block's absolute starting time. GPU rasterization transfers
-only the compact display image to Matplotlib. It runs with CUDA or OpenCL (`backend` and `device`
-settings, as in the solvers); with OpenCL the image is made by OpenCL versions of the same kernels. See [GPU continuation](../GQIS_API.md#continuing-on-the-gpu)
+only the compact display image to Matplotlib. The example runs with CUDA or OpenCL (`backend` and `device`
+settings, as in the solvers); with OpenCL the display image is also made with OpenCL. See [GPU continuation](../GQIS_API.md#continuing-on-the-gpu)
 for the corresponding API calls.
 
 The optional `calibrate_timesteps` line chooses the time step automatically. Because one frame is too short

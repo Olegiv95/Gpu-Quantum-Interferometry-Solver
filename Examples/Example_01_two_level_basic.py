@@ -60,7 +60,7 @@ def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, calibr
                         var_arrays={eps: eps_list, A: A_list},
                         const_values={Delta: float(delta), gamma1S: float(gamma1),
                                       gamma2S: float(gamma2)},
-                        solver=solver, solver_frequency=float(w),  # solver_frequency: used by anas5 only
+                        solver=solver, solver_frequency=float(w),  # for anas5 and the calibration report
                         calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
                         backend=backend, device=device,  # CUDA or OpenCL and the device; printed once.
                         timings=False)  # Display RHS-generation and computation timings when True.

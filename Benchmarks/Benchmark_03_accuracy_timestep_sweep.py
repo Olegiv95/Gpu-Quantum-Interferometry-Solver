@@ -68,7 +68,7 @@ GQIS_SOLVER_DESCRIPTIONS = {
     "tsit5": "fixed-step Tsitouras fifth-order formula",
     "alshina6": "fixed-step seven-stage Alshina sixth-order formula",
     "dop853": "fixed-step Dormand-Prince eighth-order DOP853 main formula",
-    "tsit5a": "adaptive Tsitouras 5(4); tlist sets the output points and the largest step",
+    "tsit5a": "adaptive Tsitouras 5(4); steps follow the step tolerances and cross the tlist output points",
 }
 GQIS_ACCURACY_SOLVERS = {f"gqis_{method}": method for method in GQIS_SOLVER_LABELS}
 ACCURACY_SOLVERS = (*GQIS_ACCURACY_SOLVERS, *OTHER_SOLVERS)
