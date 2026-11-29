@@ -34,7 +34,8 @@ MANUAL_CUPY_CACHE.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("CUPY_CACHE_DIR", str(MANUAL_CUPY_CACHE))
 
 # Set the cache environment before these imports can load CuPy.
-from Benchmark_full_tools import benchmark_output_path, print_equipment_info  # noqa: E402
+from Benchmark_full_tools import (benchmark_output_path, check_solver_names, gqis_backend,  # noqa: E402
+                                  print_equipment_info, set_gqis_backend)
 from gqis import build_reduced_lindblad_rhs, mesolve_2D  # noqa: E402
 
 JULIA_SOLVER_MODES = {"julia_gpu_fp64": "fp64", "julia_gpu_fp32": "fp32",
@@ -56,7 +57,7 @@ SOLVER_METHOD_LABELS = {"python_cpu": "RK4", "python_ode_cpu": "RK45",
                         "julia_gpu_fp32_fopt": "Tsit5 FP32-fopt"}
 GQIS_SOLVER_LABELS = {"rk4": "RK4", "lserk4": "LSRK4", "lserk4f": "LSRK4F", "dp5": "DP5",
                       "ab5": "AB5", "anas5": "Anas5", "tsit5": "Tsit5",
-                      "alshina6": "Alshina6", "dop853": "DOP853"}
+                      "alshina6": "Alshina6", "dop853": "DOP853", "tsit5a": "Tsit5A"}
 GQIS_SOLVER_DESCRIPTIONS = {
     "rk4": "fixed-step classical RK4",
     "lserk4": "fixed-step Carpenter-Kennedy 2N54",
@@ -67,6 +68,7 @@ GQIS_SOLVER_DESCRIPTIONS = {
     "tsit5": "fixed-step Tsitouras fifth-order formula",
     "alshina6": "fixed-step seven-stage Alshina sixth-order formula",
     "dop853": "fixed-step Dormand-Prince eighth-order DOP853 main formula",
+    "tsit5a": "adaptive Tsitouras 5(4); steps follow the step tolerances and cross the tlist output points",
 }
 GQIS_ACCURACY_SOLVERS = {f"gqis_{method}": method for method in GQIS_SOLVER_LABELS}
 ACCURACY_SOLVERS = (*GQIS_ACCURACY_SOLVERS, *OTHER_SOLVERS)
@@ -223,11 +225,13 @@ def julia_observable_output(expression: str, problem: str) -> str:
 
 
 def solver_label(solver: str) -> str:
-    return f"{SOLVER_NAMES[solver]}({SOLVER_METHOD_LABELS[solver]})"
+    base, _, backend = solver.partition("@")
+    label = f"{SOLVER_NAMES[base]}({SOLVER_METHOD_LABELS[base]})"
+    return f"{label} @{backend}" if backend else label
 
 
 def is_gqis_solver(solver: str) -> bool:
-    return solver in GQIS_ACCURACY_SOLVERS
+    return solver.partition("@")[0] in GQIS_ACCURACY_SOLVERS
 
 
 def is_julia_solver(solver: str) -> bool:
@@ -235,7 +239,9 @@ def is_julia_solver(solver: str) -> bool:
 
 
 def gqis_method(solver: str, cfg: BenchConfig) -> str:
-    return GQIS_ACCURACY_SOLVERS.get(solver, cfg.gqis_solver)
+    """GQIS method with the solver's "@backend[:device]" suffix, e.g. "rk4@opencl:GPU"."""
+    base, at, backend = solver.partition("@")
+    return GQIS_ACCURACY_SOLVERS.get(base, cfg.gqis_solver) + at + backend
 
 
 def print_progress(label: str, done: int, total: int, started: float,
@@ -267,6 +273,7 @@ def run_gpu_solver(cfg: BenchConfig) -> tuple[np.ndarray, float]:
     fp64 = cfg.gpu_precision == "fp64"
     scalar_dtype = np.float64 if fp64 else np.float32
     _, H, drive_expr, col_ops, mean_op, const_values, (eps, A) = problem_definition(cfg)
+    method = cfg.gqis_solver.partition("@")[0]  # the suffix selects the backend
 
     # Diagnostic settings are passed as one group; the flat form (timings=..., return_timing_info=True,
     # ignore_non_finite_output=...) remains fully supported and equivalent.
@@ -277,9 +284,9 @@ def run_gpu_solver(cfg: BenchConfig) -> tuple[np.ndarray, float]:
         var_arrays={eps: np.asarray(cfg.eps_list, dtype=scalar_dtype),
                     A: np.asarray(cfg.A_list, dtype=scalar_dtype)},
         const_values=const_values, output_mode=cfg.comparison_output, fp64=fp64,
-        solver=cfg.gqis_solver, unroll=cfg.gqis_unroll,
-        solver_frequency=(cfg.w if cfg.gqis_solver.lower() == "anas5" else None),
-        warmup_time=cfg.warmup_time, diagnostics=diagnostics)
+        solver=method, unroll=cfg.gqis_unroll,
+        solver_frequency=(cfg.w if method.lower() == "anas5" else None),
+        warmup_time=cfg.warmup_time, diagnostics=diagnostics, **gqis_backend(cfg.gqis_solver))
     LAST_GQIS_RHS_CODEGEN_S = float(timing_info["rhs_codegen_s"])
     LAST_GQIS_RHS_CACHE = str(timing_info["cached_rhs"])
 
@@ -680,9 +687,7 @@ def _reduced_time_grid(cfg: BenchConfig, requested_divider: float) -> BenchConfi
 
 def _solver_names(value) -> tuple[str, ...]:
     names = tuple(part.strip() for part in value.split(",")) if isinstance(value, str) else tuple(value)
-    unknown = [name for name in names if name not in ACCURACY_SOLVER_SET]
-    if unknown:
-        raise ValueError(f"Unknown target solvers: {', '.join(unknown)}")
+    check_solver_names(names, ACCURACY_SOLVER_SET)
     return names
 
 
@@ -712,9 +717,9 @@ def _warm_gqis(cfg: BenchConfig, solver: str, *, first: bool) -> float:
         gqis_solver=gqis_method(solver, cfg))
     if first:
         print(f"Preparing shared GQIS symbolic RHS and compiling/warming "
-              f"{solver_label(solver)} CUDA kernel...")
+              f"{solver_label(solver)} kernel...")
     else:
-        print(f"Compiling/warming {solver_label(solver)} CUDA kernel with shared RHS...")
+        print(f"Compiling/warming {solver_label(solver)} kernel with shared RHS...")
     run_gpu_solver(warm_cfg)
     if first:
         if LAST_GQIS_RHS_CACHE == "miss":
@@ -789,7 +794,7 @@ def _reference_metadata(settings: dict, cfg: BenchConfig) -> dict:
     if is_gqis_solver(settings["reference_solver"]):
         metadata["gqis_solver"] = gqis_method(settings["reference_solver"], cfg)
         metadata["gqis_unroll"] = cfg.gqis_unroll
-        if metadata["gqis_solver"].lower() == "anas5":
+        if metadata["gqis_solver"].partition("@")[0].lower() == "anas5":
             metadata["gqis_solver_frequency"] = cfg.w
     return metadata
 
@@ -1280,6 +1285,7 @@ def _save_run_settings(settings: dict, path: Path) -> None:
 
 def run_accuracy_timestep_sweep(settings: dict | None = None) -> list[dict]:
     settings = dict(user_settings() if settings is None else settings)
+    set_gqis_backend(settings)
     settings["problem"] = str(settings["problem"]).lower()
     settings["four_level_regime"] = str(settings["four_level_regime"]).lower()
     settings["comparison_output"] = str(settings["comparison_output"]).lower()
@@ -1288,8 +1294,7 @@ def run_accuracy_timestep_sweep(settings: dict | None = None) -> list[dict]:
     reference_solver = str(settings["reference_solver"])
     target_solvers = _solver_names(settings["target_solvers"])
     dividers = tuple(float(value) for value in settings["step_count_dividers"])
-    if reference_solver not in ACCURACY_SOLVER_SET:
-        raise ValueError(f"Unknown reference solver: {reference_solver}")
+    check_solver_names((reference_solver,), ACCURACY_SOLVER_SET)
     if not dividers or dividers[0] != 1.0 or any(value <= 0.0 for value in dividers):
         raise ValueError("step_count_dividers must start with 1 and contain positive values.")
 
@@ -1327,7 +1332,7 @@ def run_accuracy_timestep_sweep(settings: dict | None = None) -> list[dict]:
         if index == 0:
             gqis_preparation_time = preparation_time
 
-    print_equipment_info()
+    print_equipment_info(solvers=(reference_solver, *target_solvers))
     print(f"Automated {settings['problem'].replace('_', '-') } time-grid accuracy sweep")
     if settings["problem"] == "four_level":
         print(f"Benchmark 02 regime: {settings['four_level_regime']}")
@@ -1336,7 +1341,7 @@ def run_accuracy_timestep_sweep(settings: dict | None = None) -> list[dict]:
     print(f"Comparison output: {reference_cfg.comparison_output}")
     displayed_solvers = tuple(dict.fromkeys((reference_solver, *target_solvers)))
     print("methods: " + "; ".join(
-        f"{solver}={SOLVER_METHODS[solver]}" for solver in displayed_solvers))
+        f"{solver}={SOLVER_METHODS[solver.partition('@')[0]]}" for solver in displayed_solvers))
     if "qutip_cpu" in {reference_solver, *target_solvers}:
         print(f"QuTiP drive mode: {settings['qutip_drive_mode']}")
     selected_julia = tuple(s for s in displayed_solvers if is_julia_solver(s))
@@ -1431,9 +1436,9 @@ def run_accuracy_timestep_sweep(settings: dict | None = None) -> list[dict]:
                 "acceptable_max_abs_limit": float(settings["acceptable_max_abs"]),
                 "gqis_preparation_time_s": gqis_preparation_time,
                 "reference_solver": reference_solver,
-                "reference_numerical_method": SOLVER_METHODS[reference_solver],
+                "reference_numerical_method": SOLVER_METHODS[reference_solver.partition("@")[0]],
                 "target_solver": solver,
-                "target_numerical_method": SOLVER_METHODS[solver],
+                "target_numerical_method": SOLVER_METHODS[solver.partition("@")[0]],
                 "gqis_solver": gqis_method(solver, target_cfg) if is_gqis_solver(solver) else "",
                 "gqis_solver_frequency": (
                     target_cfg.w if is_gqis_solver(solver)
@@ -1523,7 +1528,7 @@ def user_settings() -> dict:
         # Exactly one reference and any number of targets may be selected.
         # GQIS general: gqis_rk4, gqis_lserk4, gqis_dp5, gqis_tsit5,
         #               gqis_alshina6, gqis_dop853
-        # GQIS specialized: gqis_anas5 (periodic), gqis_ab5 (multistep)
+        # GQIS specialized: gqis_anas5 (periodic), gqis_ab5 (multistep), gqis_tsit5a (adaptive step)
         # Julia: julia_gpu_fp64 (all FP64), julia_gpu_fp32 (all FP32),
         #        julia_gpu_fp32_opt (FP64 clock, FP32 calculation),
         #        julia_gpu_fp32_fopt (FP32 time reconstructed from integer step)
@@ -1544,6 +1549,8 @@ def user_settings() -> dict:
             #"qutip_cpu",            # adaptive CPU timing point
                    ),
         "GQIS_unroll": False,  # True forces solver-loop unrolling
+        # GQIS solvers run on gqis_backend; a suffix overrides it, e.g. "gqis_rk4@opencl", "gqis_rk4@opencl:CPU".
+        "gqis_backend": "auto",  # "auto", "cuda", "opencl", + ":device", e.g. "opencl:GPU" (gqis.list_devices())
         # Square parameter grid and fixed-step sweep. Each divider reduces the
         # target step count; the reference always uses its independent density.
         "grid_side_dimension": 2048,

@@ -24,10 +24,11 @@ class OdeApiTests(unittest.TestCase):
         fake = SimpleNamespace(float32=np.float32, float64=np.float64,
             complex64=np.complex64, complex128=np.complex128, ndarray=np.ndarray,
             asarray=np.asarray, asnumpy=np.asarray, zeros=np.zeros, RawKernel=kernel,
-            all=np.all, isfinite=np.isfinite)
-        self.mock = patch.object(core, "cp", fake)
-        self.mock.start()
-        self.addCleanup(self.mock.stop)
+            all=np.all, isfinite=np.isfinite, ascontiguousarray=np.ascontiguousarray)
+        for mock in (patch.object(core, "cp", fake),
+                     patch.object(core, "select_backend", return_value=("cuda", None, "mock GPU"))):
+            mock.start()
+            self.addCleanup(mock.stop)
         for cache in (core._RHS_CODE_CACHE, core._KERNEL_CACHE, core._TIMESTEP_CALIBRATION_CACHE):
             cache.clear()
             self.addCleanup(cache.clear)
@@ -290,13 +291,16 @@ class OdeApiTests(unittest.TestCase):
                            return_timing_info=True, **kwargs)
         return info["timestep_calibration"]
 
-    def test_timestep_calibration_mean_uses_first_order_estimate(self):
+    def test_timestep_calibration_mean_order_follows_mean_interpolation(self):
         # Fake right-endpoint mean with error 1/steps: the limit 1e-3 needs 1000 steps.
         def fake(call):
             return 0.3 + 1.0 / (len(call["tlist"]) - 1)
         limits = dict(rms_atol=1e-3, max_atol=1e-2)
-        self.assertEqual(self._calibrated(fake, output_mode="mean", calibrate_timesteps=limits)["steps"], 1024)
-        # The same error treated with the RK4 order would accept 724 steps (error 1.4e-3).
+        constant = self._calibrated(fake, output_mode="mean", mean_interpolation="piecewise_constant",
+                                    calibrate_timesteps=limits)
+        self.assertEqual(constant["steps"], 1024)
+        # The cubic Hermite mean uses the RK4 order, like the final value: 724 steps (error 1.4e-3 here).
+        self.assertEqual(self._calibrated(fake, output_mode="mean", calibrate_timesteps=limits)["steps"], 724)
         self.assertEqual(self._calibrated(fake, output_mode="final", calibrate_timesteps=limits)["steps"], 724)
 
     def test_tsit5a_calibration_scales_both_tolerances(self):
@@ -363,7 +367,26 @@ class OdeGpuTests(unittest.TestCase):
             np.testing.assert_allclose(final[0, 0], [np.exp(-1), 0.5], atol=2e-5)
             np.testing.assert_allclose(trace[0, 0, :, 0], np.exp(-times), atol=2e-5)
             np.testing.assert_allclose(trace[0, 0, :, 1], times**2/2, atol=2e-5)
-        mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean")
+        for solver in ("rk4", "lserk4", "lserk4f", "dp5", "ab5", "anas5", "tsit5", "alshina6", "dop853"):
+            # Cubic Hermite mean: time integral over [0, 1], over [0.25, 1], and of the observable x^2.
+            mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean", solver=solver)
+            np.testing.assert_allclose(mean[0, 0], [1 - np.exp(-1), 1 / 6], atol=2e-6)
+            mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean", solver=solver,
+                               warmup_time=0.25)  # window [0.25, 1]
+            np.testing.assert_allclose(mean[0, 0], [(np.exp(-0.25) - np.exp(-1)) / 0.75,
+                                                    (1 - 0.25**3) / 6 / 0.75], atol=2e-6)
+            mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean", solver=solver,
+                               warmup_time=0.25, observable=x**2)
+            np.testing.assert_allclose(mean[0, 0], (np.exp(-0.5) - np.exp(-2)) / 2 / 0.75, atol=2e-6)
+        for solver, warmup in (("rk4", 0.0), ("lserk4f", 0.25), ("ab5", 0.25)):  # linear: trapezoidal rule
+            window = grid[int(warmup * 128):]
+            values = np.stack([np.exp(-window), window**2 / 2])
+            trapezoid = (values[:, 1:] + values[:, :-1]).sum(axis=1) / 2 * (grid[1] - grid[0]) / (1 - warmup)
+            mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean", solver=solver,
+                               warmup_time=warmup, mean_interpolation="linear")
+            np.testing.assert_allclose(mean[0, 0], trapezoid, atol=2e-6)
+        mean = odesolve_2D([-x, t], [x, y], [1, 0], grid, output_mode="mean",
+                           mean_interpolation="piecewise_constant")
         np.testing.assert_allclose(mean[0, 0], [np.exp(-grid[1:]).mean(),
             (grid[1:]**2/2).mean()], atol=2e-5)
 

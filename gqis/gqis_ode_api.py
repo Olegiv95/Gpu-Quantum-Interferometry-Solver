@@ -18,8 +18,8 @@ def odesolve_2D(rhs, state_symbols=None, y0=None, tlist=None, *, var_arrays=None
                 const_values=None, time_symbol=None, observable=None, output_mode="final",
                 y0_values=None, runtime_consts=None, keep_symbolic_consts=None, solver="rk4",
                 fp64=False, return_time_trace=False, time_trace_every=None, t_in=0.0,
-                return_device=False, calibrate_timesteps=None, consts=None, initial=None, output=None,
-                solver_options=None, codegen=None, diagnostics=None, **option_set):
+                return_device=False, calibrate_timesteps=None, backend="auto", device=None, consts=None,
+                initial=None, output=None, solver_options=None, codegen=None, diagnostics=None, **option_set):
     """Solve real first-order ODEs over zero, one or two parameter-sweep axes.
 
     rhs: Sequence/column matrix of dy/dt expressions in state_symbols order.
@@ -34,12 +34,15 @@ def odesolve_2D(rhs, state_symbols=None, y0=None, tlist=None, *, var_arrays=None
         Use None with y0_values for explicit per-trajectory initial states.
     tlist: Uniform increasing times beginning at zero; M values mean M-1 steps.
         These are elapsed times; t_in supplies the absolute initial time.
-    return_device: Return state/observable arrays on the GPU (CuPy). Trace times
+    return_device: Return state/observable arrays on the GPU (CuPy, CUDA backend). Trace times
         remain NumPy metadata. Device y0_values are accepted without a host copy.
+    backend, device: 'auto' (CUDA, otherwise OpenCL), 'cuda' or 'opencl'; device None (the fastest),
+        an index or part of the device name, as in mesolve_2D.
     observable: Optional scalar real/complex expression. Without it, output is
         the full real state vector. With it, output is the complex observable.
-    output_mode: 'final' or 'mean' (right-endpoint average). warmup_time is the
-        discarded fraction of steps, from zero to one, as in mesolve_2D.
+    output_mode: 'final' or 'mean' (time average, see mean_interpolation in mesolve_2D).
+        warmup_time is the initial fraction of time excluded from the mean, from zero to one, as in
+        mesolve_2D.
     return_time_trace: Also return sampled states, or the selected observable.
         Returns (result, trace, trace_times); time_trace_every=k samples at
         t_in + dt, t_in + (k+1)*dt, ... . The initial state is not included in the trace.
@@ -187,7 +190,7 @@ _DUMMY_SWEEP = sp.Symbol("ode_dummy", real=True)
 def _solve_ode_system(rhs, state_symbols, y0, tlist, *, var_arrays, const_values, time_symbol,
                       observable, output_mode, y0_values, runtime_consts, keep_symbolic_consts,
                       solver, fp64, return_time_trace, time_trace_every, t_in, return_device,
-                      calibrate_timesteps,
+                      calibrate_timesteps, backend, device,
                       **option_set):
     """Validate a direct ODE model and run it through the shared CUDA sweep engine."""
     from .solver import CompiledRHS, _solve_symbolic_system
@@ -232,7 +235,8 @@ def _solve_ode_system(rhs, state_symbols, y0, tlist, *, var_arrays, const_values
             rho0_values=y0_values, output_mode=mode, solver=solver, fp64=fp64,
             return_time_trace=return_time_trace, time_trace_every=time_trace_every,
             t_in=t_in, return_device=return_device, calibrate_timesteps=calibrate_timesteps,
-            compiled_rhs=compiled, _ode_size=compiled.state_size, _state_trace=not has_observable,
+            backend=backend, device=device, compiled_rhs=compiled, _ode_size=compiled.state_size,
+            _state_trace=not has_observable,
             **option_set)
 
     if state_symbols is None:
@@ -251,5 +255,5 @@ def _solve_ode_system(rhs, state_symbols, y0, tlist, *, var_arrays, const_values
         output_mode=mode, solver=solver, fp64=fp64,
         return_time_trace=return_time_trace, time_trace_every=time_trace_every,
         t_in=t_in, return_device=return_device, calibrate_timesteps=calibrate_timesteps,
-        _ode_size=model["size"], _state_trace=observable is None,
+        backend=backend, device=device, _ode_size=model["size"], _state_trace=observable is None,
         **option_set)

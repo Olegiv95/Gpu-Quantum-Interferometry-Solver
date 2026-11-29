@@ -8,7 +8,7 @@ valuable and remain visible in the Git history.
 
 Search existing issues first. Reports of bugs and numerical errors should include a
 minimal reproducing model, relevant console output, the output of `gqis-check`,
-model and grid settings, and CUDA/CuPy versions. When relevant, report
+model and grid settings, and CUDA/CuPy or pyopencl versions. When relevant, report
 the selected solver and convergence after refining the time grid. The
 [accuracy benchmark](BENCHMARKS.md#benchmark-03-accuracy-and-convergence) provides examples of these comparisons.
 For general ODE problems, include the SymPy derivatives and initial conditions passed to `odesolve_2D`.
@@ -27,7 +27,7 @@ pip install -e ".[cuda12,examples,benchmarks,test,dev]"
 ```
 
 Replace `cuda12` with the matching CUDA extra when needed, and install only one
-CuPy binary distribution.
+CuPy binary distribution. For the OpenCL backend, replace `cuda12` with `opencl`.
 
 Run:
 
@@ -36,7 +36,7 @@ python -m ruff check .
 python -m pytest -m "not gpu"
 ```
 
-On an NVIDIA CUDA system, also run `python -m pytest` and
+On a system with CUDA or OpenCL, also run `python -m pytest` and
 `gqis-check --installation-test`.
 
 ## Style
@@ -55,7 +55,7 @@ validation. Changes to equation generation, time grids, initial states, caching,
 or the CUDA kernel benefit from focused regression checks and a numerical comparison.
 Use [Benchmark 03](BENCHMARKS.md#benchmark-03-accuracy-and-convergence) for Lindblad accuracy sweeps;
 for general ODEs, use an analytic solution or an appropriate numerical reference.
-Report the method, step size and observable being compared. If CUDA validation is unavailable,
+Report the method, step size and observable being compared. If GPU validation is unavailable,
 state that so a maintainer can perform it.
 
 For performance changes, report hardware, software versions, grid, precision,

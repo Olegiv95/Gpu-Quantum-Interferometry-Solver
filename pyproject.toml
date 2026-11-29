@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gqis"
-version = "0.3.0"
-description = "CUDA solver for massive sweeps over parameters and initial conditions of symbolic Lindblad systems and general ordinary differential equations."
+version = "0.4.0"
+description = "GPU (CUDA or OpenCL) solver for massive sweeps over parameters and initial conditions of symbolic Lindblad systems and general ordinary differential equations."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -15,6 +15,7 @@ authors = [
 keywords = [
     "GQIS",
     "CUDA",
+    "OpenCL",
     "CuPy",
     "SymPy",
     "Lindblad",
@@ -51,6 +52,7 @@ gqis-check = "gqis.check_environment:main"
 cuda11 = ["cupy-cuda11x>=13,<14"]
 cuda12 = ["cupy-cuda12x>=13"]
 cuda13 = ["cupy-cuda13x>=14"]
+opencl = ["pyopencl"]
 examples = ["matplotlib>=3.7"]
 benchmarks = ["matplotlib>=3.7", "qutip>=5.0", "scipy>=1.10"]
 test = ["pytest>=8"]
@@ -74,7 +76,7 @@ gqis = ["N_Level_Kernel.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["gpu: requires a working CUDA GPU"]
+markers = ["gpu: requires a working CUDA GPU", "opencl: requires pyopencl and an OpenCL device"]
 
 [tool.ruff]
 target-version = "py310"

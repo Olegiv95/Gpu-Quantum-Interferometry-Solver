@@ -9,6 +9,8 @@ Use Benchmark 03 to choose a solver and time resolution that keep the RMS (root-
 and maximum errors within set limits against a numerical reference.
 Use Benchmark 04 to see how the calculation time grows with the Hilbert-space dimension, compared with
 dynamiqs and Julia DiffEqGPU. The bundled problems are Lindblad systems.
+[CUDA and OpenCL](#cuda-and-opencl) compares the two GQIS backends on the same GPU and lists OpenCL
+times on other devices.
 
 ## Benchmark 01 And 02: Comparison And Scaling
 
@@ -39,7 +41,7 @@ All four modes accept these solver names:
 
 | Name | Implementation |
 | --- | --- |
-| `gqis_rk4`, `gqis_lserk4`, `gqis_lserk4f`, `gqis_dp5`, `gqis_tsit5`, `gqis_anas5`, `gqis_ab5`, `gqis_alshina6`, `gqis_dop853` | GQIS fixed-step CUDA methods; `gpu` is an RK4 default alias |
+| `gqis_rk4`, `gqis_lserk4`, `gqis_lserk4f`, `gqis_dp5`, `gqis_tsit5`, `gqis_anas5`, `gqis_ab5`, `gqis_alshina6`, `gqis_dop853` | GQIS fixed-step methods; `gpu` is an RK4 default alias |
 | `python_cpu` | Python fixed-step RK4 reference on CPU |
 | `python_ode_cpu` | Adaptive SciPy `solve_ivp`, RK45, on CPU |
 | `qutip_cpu` | Adaptive QuTiP `mesolve` on CPU |
@@ -47,6 +49,14 @@ All four modes accept these solver names:
 
 See [method choices and costs](GQIS_API.md#available-solvers) for the GQIS methods.
 Anas5 uses the model's drive angular frequency as its fitted frequency.
+
+GQIS solvers run on the `gqis_backend` setting (default `"auto"`). A suffix `@backend[:device]` runs one solver
+on another backend or device, so one run can compare them: `gqis_rk4@opencl`, `gqis_rk4@opencl:GPU`,
+`gqis_rk4@opencl:CPU`, `gqis_rk4@cuda:1`. The device is `GPU`, `CPU`, an index or part of a name, as listed by
+`gqis.list_devices()`. For example, `--mode diff --solver gqis_rk4 --solver-b gqis_rk4@opencl` gives the RMS and
+maximum difference between CUDA and OpenCL. The suffix works in Benchmarks 01-04. In Benchmarks 01/02 a
+suffixed solver uses the Benchmark 03 calibration of the solver without suffix; Benchmark 04 calibrates it
+separately.
 
 For the scaling benchmark, select several backends with `--full-solvers`:
 
@@ -147,17 +157,18 @@ The sweep records errors and times, highlights the **coarsest tested grid passin
 save that selection for Benchmark 01/02 with `save_optimal_dividers=True`.
 The coarsest accepted grid is not necessarily the fastest measured point when timings fluctuate.
 
-Time resolution is shown as **steps per driving period**. For adaptive SciPy and QuTiP backends,
-this quantity describes requested **output intervals per period**, not internal integration steps.
-Adaptive tolerances control internal error. A dense GQIS integration grid is not required for adaptive
-output: refine adaptive tolerances and output density separately until the compared observable converges.
-Output density affects sampled averaging.
+Time resolution is shown as **steps per driving period**. For fixed-step solvers these are the integration
+steps. Adaptive solvers (SciPy, QuTiP, `gqis_tsit5a`) choose their steps from their tolerances, so for them the
+axis gives only the output points per period. SciPy and QuTiP average over these points, so their mean still
+depends on them; `gqis_tsit5a` does not, so its curve is flat. To test an adaptive solver, refine its
+tolerances.
 
 For more Benchmark 03 options, see [presets and saved runs](#reproducing-accuracy-figures),
 [calibration files](#calibration-files-and-compatibility), and [time-grid details](#time-grids-and-legacy-option-names).
 
 The saved figures below show observable error and calculation time as time resolution changes;
-the calculation times were measured in these accuracy runs.
+the calculation times were measured in these accuracy runs. The figures and times were measured before version
+0.4.0, with the mean over the step endpoints (now `mean_interpolation="piecewise_constant"`).
 
 ### Small Two-Level Grid Accuracy Scaling With Independent QuTiP Reference
 
@@ -208,6 +219,8 @@ GPU libraries, dynamiqs and Julia DiffEqGPU, for two model families:
 **Measured times.** The calculation time (solid curves) is the GPU time of one solve over the full grid. The
 total time (dotted curves) is the time of a first call: model construction, symbolic ODE generation,
 kernel compilation and that solve. Repeated calls with the same model cost only the calculation time.
+The saved results were measured before version 0.4.0, when the `mean` of fixed-step solvers averaged over the
+step endpoints and `tsit5a` ended a step at every `tlist` output time.
 
 **Accuracy.** Each solver is calibrated so that the resulting observable map has an RMS error below
 `1e-3` and a maximum error below `1e-2`, refining the time grid until the result converges, as in
@@ -268,6 +281,55 @@ DiffEqGPU. At `Nph = 10` GQIS(TSIT5A) takes **251 s** against **1370 s** for dyn
 out of GPU memory.
 
 [Timing data (CSV)](./Benchmarks/results/Benchmark_04_hilbert_space_scaling_calibrated.csv) | [dynamiqs data (CSV)](./Benchmarks/results/Benchmark_04_hilbert_space_scaling_dynamiqs_calibrated.csv) | [Figure file (PNG)](./Benchmarks/results/Benchmark_04_hilbert_space_scaling_calibrated_plot.png)
+
+## CUDA And OpenCL
+
+GQIS runs the same generated kernel through CUDA or, translated to OpenCL C, through OpenCL; see
+[backend](GQIS_API.md#backend-cuda-or-opencl). Both were timed on one NVIDIA GeForce RTX 5070 Ti (16 GB) in
+FP32, with the Benchmark 01-04 models; the benchmarks repeat these comparisons with the backend suffix, e.g.
+`--full-solvers gqis_rk4,gqis_rk4@opencl` for times and `--mode diff --solver gqis_rk4 --solver-b gqis_rk4@opencl`
+for differences. The times are calculation times of the kernel, without preparation. The RMS and maximum differences are
+taken over all grid points of |OpenCL result - CUDA result| and divided by the largest absolute value of the CUDA
+map.
+
+**Same GPU.** With RK4 the OpenCL/CUDA time ratio stays close to 1:
+
+| Sweep | Solver | OpenCL/CUDA time | RMS difference | Max. difference |
+| --- | --- | --- | --- | --- |
+| Benchmark 01 model, grids `16 x 16` to `32768 x 32768`, 10,240 steps | RK4 | 0.91-1.11 | 0 | 0 (identical) |
+| Benchmark 02 model, grids `16 x 16` to `16384 x 16384`, 5,840 steps | RK4 | 0.80-0.98 | 6e-7 to 7e-7 | 2e-6 to 7e-6 |
+| Benchmark 04 models, dimension 2-16, `1024 x 1024`, 5,120 steps | RK4 | 0.93-1.15 | 3e-7 to 4e-6 | up to 5e-5 |
+| Same, dimension 2-18 | LSERK4F | 0.92-1.46 | 3e-7 to 6e-6 | 2e-6 to 6e-5 |
+| Same, dimension 2-10 | TSIT5 | 0.24-1.12 | 1e-6 to 3e-6 | up to 3e-4 |
+| Same, dimension 2-8 (differences: `Nph = 3`, `256 x 256`) | TSIT5A | 0.48-1.05 | 9e-6 | 9e-4 |
+
+With RK4 on grids from `1024 x 1024` up, the two backends differ in time by less than 10%. Larger time
+differences, in both directions, appear with LSERK4F after the solver state spills from registers (OpenCL up to
+1.46 times slower, dimension 12 and above) and with TSIT5 and TSIT5A (OpenCL up to 4 times faster); their
+cause was not analyzed further.
+
+**Repeatability.** Repeated calls with the same settings give bitwise identical maps on each backend (tested 3
+times each with RK4, TSIT5, TSIT5A and DOP853; Benchmark 04 qubit-resonator model, `Nph = 3`, `256 x 256`, 5,120
+steps). The difference between the backends therefore comes from compilation: both use FP32 with the same
+rounding, but the compilers fuse multiplications and additions differently, and their math functions (`sin`,
+`exp`, ...), division and square root can differ in the last bit. On that sweep, the RMS / maximum differences
+are 6e-7 / 5e-6 with RK4, 2e-6 / 3e-5 with DOP853, 3e-6 / 2e-4 with TSIT5 and 9e-6 / 9e-4 with TSIT5A: TSIT5
+and TSIT5A amplify these last-bit differences at a few points of the map, while the RMS difference stays small.
+
+**Accuracy.** Both backends are equally accurate. In the Benchmark 03 four-level sweep (`2048 x 2048`, 32-2048
+steps per period) against the same CUDA RK4 reference (4,096 steps per period), the RMS and maximum errors of
+RK4, TSIT5 and TSIT5A agree within 1% between CUDA and OpenCL at every tested step count, and the same step
+counts pass the limits. The OpenCL/CUDA time ratio there is 0.91-0.98 with RK4, 0.87 with TSIT5 and 0.50 with
+TSIT5A.
+
+**Other OpenCL devices.** The same `1024 x 1024` sweeps with RK4:
+
+| Device | Benchmark 01 model (10,240 steps) | Benchmark 02 model (5,840 steps) |
+| --- | --- | --- |
+| NVIDIA GeForce RTX 5070 Ti, CUDA | 0.058 s | 0.150 s |
+| NVIDIA GeForce RTX 5070 Ti, OpenCL | 0.055 s | 0.145 s |
+| AMD Ryzen 9 9900X CPU (12 cores, Intel OpenCL runtime) | 0.79 s | 1.90 s |
+| AMD Radeon iGPU (gfx1036) | 4.57 s | 10.45 s |
 
 ## Summary
 

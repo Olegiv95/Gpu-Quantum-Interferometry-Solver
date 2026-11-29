@@ -63,7 +63,7 @@ def main() -> None:
 
     available = _unique(rows, "target_solver")
     selected = tuple(options["include_solvers"]) or available
-    unknown = [solver for solver in selected if solver not in ACCURACY_SOLVER_SET]
+    unknown = [solver for solver in selected if solver.partition("@")[0] not in ACCURACY_SOLVER_SET]
     missing = [solver for solver in selected if solver not in available]
     if unknown:
         raise ValueError(f"Unknown solver names: {', '.join(unknown)}")
@@ -115,7 +115,7 @@ def main() -> None:
 def user_settings() -> dict:
     """User-editable CSV, solver-selection, and figure settings."""
     return {
-        "csv_file": "results\Benchmark_03_four_level_accuracy_timestep_sweep_metrics.csv",
+        "csv_file": "results/Benchmark_03_four_level_accuracy_timestep_sweep_metrics.csv",
         # Empty tuple includes every solver in the CSV. Otherwise list only the
         # curves wanted in the regenerated figure, in the desired legend order.
         #"include_solvers": (),

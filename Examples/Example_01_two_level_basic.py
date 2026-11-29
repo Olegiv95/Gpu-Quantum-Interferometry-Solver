@@ -30,7 +30,8 @@ def save_map_csv(filename, eps_axis, A_axis, values):
     print(f"Saved numerical data: {path}")
 
 
-def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, calibrate_timesteps=None, solver="rk4"):
+def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, calibrate_timesteps=None, solver="rk4",
+                       backend="auto", device=None):
     """Two-level GPU solver: returns map with rows=A and cols=eps."""
 
     # Symbolic model ------------------------------------------------------
@@ -59,8 +60,9 @@ def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, calibr
                         var_arrays={eps: eps_list, A: A_list},
                         const_values={Delta: float(delta), gamma1S: float(gamma1),
                                       gamma2S: float(gamma2)},
-                        solver=solver, solver_frequency=float(w),  # solver_frequency: used by anas5 only
+                        solver=solver, solver_frequency=float(w),  # for anas5 and the calibration report
                         calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
+                        backend=backend, device=device,  # CUDA or OpenCL and the device; printed once.
                         timings=False)  # Display RHS-generation and computation timings when True.
     # Transfer the result to CPU memory and orient it for plotting.
     return np.abs(np.asarray(result)).T
@@ -97,7 +99,8 @@ def main() -> None:
     # Solve ---------------------------------------------------------------
     solve_start = time.time()  # Start measuring solving time
     p_mat = gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2,
-                               calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"])
+                               calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"],
+                               backend=settings["backend"], device=settings["device"])
     print(f"GPU solve time: {time.time() - solve_start:.2f}s")  # Print solving time
 
     if settings["save_data"]:
@@ -144,6 +147,8 @@ def user_settings() -> dict:
         # "calibrate_timesteps": dict(rms_atol=1e-3, max_atol=1e-2, sample_stride=8),  # automatic time step
         # rms_atol / max_atol: allowed RMS / maximum error of the resulting values all over the map.
         # sample_stride: test grid subsampling coefficient.
+        "backend": "auto",  # "auto" (CUDA, else OpenCL), "cuda" or "opencl".
+        "device": None,  # None: fastest; "GPU", "CPU", index or name part (list: gqis.list_devices()).
         # Optional numerical-data export. Relative names go to Examples/results/.
         # CSV contains Origin-friendly XYZ columns and is ignored by Git.
         "save_data": False,

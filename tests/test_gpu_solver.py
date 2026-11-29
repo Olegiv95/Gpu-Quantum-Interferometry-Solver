@@ -236,9 +236,6 @@ def test_calibration_meets_limits_for_ode_outputs(solver, output):
     from gqis import odesolve_2D
     import gqis.solver as core
 
-    if solver == "tsit5a" and output == "mean":
-        pytest.skip("tsit5a averages with the trapezoidal rule over its steps; with a smooth solution "
-                    "and a coarse tlist this quadrature error is not controlled by the step tolerance")
     x, v, t, damping, amplitude = sp.symbols("x v t damping amplitude", real=True)
     axes = {damping: np.linspace(0.1, 0.5, 16), amplitude: np.linspace(0.1, 1.0, 16)}
 
@@ -260,7 +257,8 @@ def test_calibration_meets_limits_for_ode_outputs(solver, output):
     elif output == "mean":  # reference: exact time integral of a fine trace
         _, fine_trace, fine_times = run(16384, return_time_trace=True)
         states = np.concatenate([np.broadcast_to([1.0, 0.0], fine_trace.shape[:2] + (1, 2)), fine_trace], axis=2)
-        reference = np.trapezoid(states, np.concatenate([[0.0], fine_times]), axis=2) / 20.0
+        steps = np.diff(np.concatenate([[0.0], fine_times]))[:, None]  # trapezoid rule over axis 2
+        reference = np.sum(0.5 * (states[:, :, 1:] + states[:, :, :-1]) * steps, axis=2) / 20.0
         _assert_within(result, reference, limits["rms_atol"], limits["max_atol"])
     else:
         _assert_within(result, run(16384, **options), limits["rms_atol"], limits["max_atol"])
@@ -297,15 +295,18 @@ def test_tsit5a_time_average_integrates_over_adaptive_steps(fp64_time):
     dummy = sp.Symbol("dummy", real=True)
     hamiltonian = sp.Matrix([[0, 1], [1, 0]]) / 2  # rho00(t) = cos(t/2)^2 from |0>
     projector = sp.Matrix([[1, 0], [0, 0]])
-    tlist = np.linspace(0.0, 10.0, 6, dtype=np.float64)  # 5 output intervals of length 2
-    value, info = mesolve_2D(
-        hamiltonian, sp.Integer(0), [], projector, tlist,
-        var_arrays={dummy: np.array([0.0], dtype=np.float64)}, rho0=sp.Matrix([[1, 0], [0, 0]]),
-        output_mode="mean", warmup_time=0.2, solver="tsit5a", fp64=True, return_timing_info=True,
-        adaptive_options={"step_rtol": 1e-10, "step_atol": 1e-10, "fp64_time": fp64_time,
-                          "count_steps": True, "max_substeps": 10000},
-    )
     expected = 0.5 + (np.sin(10.0) - np.sin(2.0)) / (2.0 * 8.0)  # average over [2, 10]
-    # Trapezoid rule over the adaptive steps (second order): about (h^2/12) * |f'(10) - f'(2)| / 8.
-    assert abs(float(np.real(value[0, 0])) - expected) < 5.0e-5
-    assert info["adaptive_steps"]["accepted"][0, 0] > 5
+    accepted = []
+    for points in (6, 51):  # 5 or 50 output intervals; the warmup ends at an output time in both
+        value, info = mesolve_2D(
+            hamiltonian, sp.Integer(0), [], projector, np.linspace(0.0, 10.0, points, dtype=np.float64),
+            var_arrays={dummy: np.array([0.0], dtype=np.float64)}, rho0=sp.Matrix([[1, 0], [0, 0]]),
+            output_mode="mean", warmup_time=0.2, solver="tsit5a", fp64=True, return_timing_info=True,
+            adaptive_options={"step_rtol": 1e-10, "step_atol": 1e-10, "fp64_time": fp64_time,
+                              "count_steps": True, "max_substeps": 10000},
+        )
+        # Cubic Hermite rule over the adaptive steps: error far below the trapezoidal (h^2/12) |f'(10) - f'(2)| / 8.
+        assert abs(float(np.real(value[0, 0])) - expected) < 1.0e-7
+        accepted.append(int(info["adaptive_steps"]["accepted"][0, 0]))
+    # Without a time trace the steps cross the output times, so the tlist spacing does not change them.
+    assert accepted[0] == accepted[1] > 5

@@ -136,7 +136,7 @@ def frame_params(animated_parameter, value, base, wq1):
 
 def gpu_time_evolution(A_list, eps_list, tlist, model, params, output_mode, animated_parameter, *,
                        RHSreuse=True, averaging_skip_fraction=0.0, timings=False, fp64=False,
-                       calibrate_timesteps=None, solver="rk4"):
+                       calibrate_timesteps=None, solver="rk4", backend="auto", device=None):
     """Run one 2D GPU sweep for the four-level model."""
     # Values in const_values either get folded into the generated RHS or, for
     # selected sweep modes below, remain runtime constants so animation frames do
@@ -178,8 +178,9 @@ def gpu_time_evolution(A_list, eps_list, tlist, model, params, output_mode, anim
                         const_values=const_values, RHSreuse=RHSreuse, runtime_consts=runtime_consts,
                         keep_symbolic_consts=keep_syms if keep_syms else None, output_mode="mean",
                         warmup_time=averaging_skip_fraction, timings=timings, fp64=fp64,
-                        solver=solver, solver_frequency=float(params["w"]),  # solver_frequency: used by anas5 only
-                        calibrate_timesteps=calibrate_timesteps)  # None uses tlist as given.
+                        solver=solver, solver_frequency=float(params["w"]),  # for anas5 and the calibration report
+                        calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
+                        backend=backend, device=device)  # CUDA or OpenCL and the device; printed once.
     return np.abs(np.real(np.asarray(result))).T
 
 
@@ -276,7 +277,7 @@ def main() -> None:
                               animated_parameter, RHSreuse=True,
                               averaging_skip_fraction=averaging_skip_fraction, timings=False,
                               fp64=False, calibrate_timesteps=settings["calibrate_timesteps"],
-                              solver=settings["solver"])
+                              solver=settings["solver"], backend=settings["backend"], device=settings["device"])
     print(f"Initial frame calculation time: {time.time() - initial_frame_start:.2f}s")
 
     if output_mode == "response":
@@ -311,7 +312,8 @@ def main() -> None:
                                      animated_parameter, RHSreuse=True,
                                      averaging_skip_fraction=averaging_skip_fraction,
                                      timings=False, fp64=False,
-                                     calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"])
+                                     calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"],
+                                     backend=settings["backend"], device=settings["device"])
 
         if output_mode == "response":
             img_data = 10.0 * np.log10(np.clip(map_lin, 1.0e-30, None))
@@ -396,6 +398,8 @@ def user_settings() -> dict:
         # "calibrate_timesteps": dict(rms_atol=1e-3, max_atol=1e-2, sample_stride=8),
         # rms_atol / max_atol: allowed RMS / maximum error of the resulting values all over the map.
         # sample_stride: test grid subsampling coefficient.
+        "backend": "auto",  # "auto" (CUDA, else OpenCL), "cuda" or "opencl".
+        "device": None,  # None: fastest; "GPU", "CPU", index or name part (list: gqis.list_devices()).
         "grid_size": 512,  # square grid side per animation frame
         "save_mp4": False,  # False shows interactive animation only
         # Relative filenames are saved in Examples/results/.

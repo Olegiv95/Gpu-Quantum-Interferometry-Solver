@@ -60,10 +60,17 @@ def benchmark_sides(min_side: int, max_side: int) -> list[int]:
 
 def parse_solver_list(text: str, valid_solvers: set[str]) -> tuple[str, ...]:
     solvers = tuple(s.strip() for s in text.split(",") if s.strip())
-    unknown = [s for s in solvers if s not in valid_solvers]
-    if unknown:
-        raise ValueError(f"Unknown solver(s): {unknown}. Valid solvers: {sorted(valid_solvers)}")
+    check_solver_names(solvers, valid_solvers)
     return solvers
+
+
+def check_solver_names(solvers, valid_solvers) -> None:
+    """Reject unknown solvers, and "@backend" suffixes on solvers other than GQIS ("gpu", "gqis_*")."""
+    unknown = [s for s in solvers if base_solver(s) not in valid_solvers
+               or ("@" in s and not (s.startswith("gqis_") or s.startswith("gpu@")))]
+    if unknown:
+        raise ValueError(f"Unknown solver(s): {unknown}. Valid solvers: {sorted(valid_solvers)}; a GQIS "
+                         "solver can carry a backend, e.g. 'gqis_rk4@opencl:GPU'.")
 
 
 def benchmark_output_path(path, *, script_dir) -> Path:
@@ -100,7 +107,27 @@ def load_accuracy_dividers(path, *, expected_problem: str, expected_output: str 
                 for name, value in payload.get("solver_dividers", {}).items()}
     if any(not np.isfinite(value) or value <= 0.0 for value in dividers.values()):
         raise ValueError(f"Accuracy-divider file contains an invalid divider: {resolved}")
-    return dividers
+    # Calibrated steps per period of each solver: saved in "details", or the Benchmark 03 base / divider.
+    base = float(payload.get("target_base_steps_per_period", 0) or 0)
+    details = payload.get("details", {})
+    steps = {name: int(details.get(name, {}).get("steps_per_period") or max(1, round(base / divider)))
+             for name, divider in dividers.items() if details.get(name) or base > 0}
+    return CalibratedDividers(dividers, steps)
+
+
+class CalibratedDividers(dict):
+    """Benchmark 03 dividers by solver; ``steps_per_period`` holds the calibrated steps per period."""
+
+    def __init__(self, dividers: dict[str, float], steps_per_period: dict[str, int]):
+        super().__init__(dividers)
+        self.steps_per_period = steps_per_period
+
+
+def calibrated_steps_for_solver(dividers, solver: str) -> int | None:
+    """Calibrated steps (or output intervals) per period of a solver, or None if not calibrated."""
+    aliases = {"gpu": "gqis_rk4", "julia_gpu": "julia_gpu_fp32"}
+    name = aliases.get(base_solver(solver), base_solver(solver))
+    return getattr(dividers, "steps_per_period", {}).get(name)
 
 
 def solver_time_grid_label(solver: str, cfg) -> str:
@@ -115,6 +142,7 @@ def solver_time_grid_label(solver: str, cfg) -> str:
 def accuracy_divider_for_solver(dividers: dict[str, float], solver: str) -> float:
     """Return a calibrated divider or the documented GPU/CPU fallback."""
     aliases = {"gpu": "gqis_rk4", "julia_gpu": "julia_gpu_fp32"}
+    solver = base_solver(solver)  # a backend suffix reuses the solver's calibrated steps
     key = aliases.get(solver, solver)
     default = 10.0 if solver in {"python_cpu", "python_ode_cpu", "qutip_cpu"} else 1.0
     return float(dividers.get(key, default))
@@ -218,27 +246,58 @@ def _os_display_name() -> str:
     return f"{product} ({', '.join(suffix)})" if suffix else product
 
 
-def collect_equipment_info() -> dict[str, str]:
-    """Best-effort hardware/software metadata for saved benchmark baselines."""
+_BACKEND_VARIABLE = "GQIS_BENCHMARK_BACKEND"
+
+
+def set_gqis_backend(settings: dict) -> None:
+    """Store the ``gqis_backend`` setting; worker processes inherit it through the environment."""
+    os.environ[_BACKEND_VARIABLE] = str(settings.get("gqis_backend") or "auto")
+
+
+def gqis_backend(solver: str | None = None) -> dict:
+    """``backend`` and ``device`` keyword arguments for a GQIS solve call.
+
+    Text "backend[:device]", e.g. "opencl:GPU": from a solver suffix ("gqis_rk4@opencl:RTX"), otherwise
+    from the ``gqis_backend`` setting (default "auto")."""
+    text = (solver.partition("@")[2] if solver and "@" in solver
+            else os.environ.get(_BACKEND_VARIABLE, "auto"))
+    backend, _, device = text.partition(":")
+    return {"backend": backend or "auto", "device": int(device) if device.isdigit() else (device or None)}
+
+
+def base_solver(name: str) -> str:
+    """Solver name without its "@backend[:device]" suffix."""
+    return name.partition("@")[0]
+
+
+def collect_equipment_info(solvers=()) -> dict[str, str]:
+    """Best-effort hardware/software metadata for saved benchmark baselines.
+
+    ``gpu``/``backend`` describe the default GQIS backend; each GQIS solver in ``solvers`` gets a
+    "Solver: <name>" entry with its backend and device."""
     cpu = _windows_cpu_name() or platform.processor() or platform.uname().processor or "unknown CPU"
     gpu = "unknown GPU"
     gpu_vram_gb = ""
     cuda_runtime = ""
     cupy_version = ""
+    backend = ""
 
     try:
-        import cupy as cp
+        from gqis import select_backend
 
-        cupy_version = cp.__version__
-        device_id = cp.cuda.runtime.getDevice()
-        props = cp.cuda.runtime.getDeviceProperties(device_id)
-        name = props.get("name", b"")
-        gpu = name.decode("utf-8", errors="replace") if isinstance(name, bytes) else str(name)
-        total_mem_gb = props.get("totalGlobalMem", 0) / (1024**3)
-        if total_mem_gb > 0:
-            gpu_vram_gb = f"{total_mem_gb:.2f}"
-        version = cp.cuda.runtime.runtimeGetVersion()
-        cuda_runtime = f"{version // 1000}.{(version % 1000) // 10}"
+        backend, device, gpu = select_backend(**gqis_backend())
+        if backend == "opencl":
+            gpu_vram_gb = f"{device.global_mem_size / 1024**3:.2f}"
+        else:
+            import cupy as cp
+
+            cupy_version = cp.__version__
+            props = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice() if device is None else device)
+            total_mem_gb = props.get("totalGlobalMem", 0) / (1024**3)
+            if total_mem_gb > 0:
+                gpu_vram_gb = f"{total_mem_gb:.2f}"
+            version = cp.cuda.runtime.runtimeGetVersion()
+            cuda_runtime = f"{version // 1000}.{(version % 1000) // 10}"
     except Exception as exc:
         gpu = f"unavailable ({type(exc).__name__})"
 
@@ -256,6 +315,14 @@ def collect_equipment_info() -> dict[str, str]:
             metadata[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
             pass
+    if backend:
+        metadata["backend"] = "CUDA" if backend == "cuda" else "OpenCL"
+    for solver in dict.fromkeys(s for s in solvers if s.startswith("gqis_") or base_solver(s) == "gpu"):
+        try:
+            other, _, name = select_backend(**gqis_backend(solver))
+            metadata[f"Solver: {solver}"] = f"Backend: {'CUDA' if other == 'cuda' else 'OpenCL'} Device: {name}"
+        except Exception as exc:
+            metadata[f"Solver: {solver}"] = f"unavailable ({type(exc).__name__})"
     if cupy_version:
         metadata["cupy"] = cupy_version
     if gpu_vram_gb:
@@ -268,15 +335,19 @@ def collect_equipment_info() -> dict[str, str]:
 def format_equipment_label(metadata: dict[str, str] | None) -> str:
     if not metadata:
         return ""
-    label = f"CPU: {metadata.get('cpu', 'unknown')} | GPU: {metadata.get('gpu', 'unknown')}"
+    backend = f" ({metadata['backend']})" if metadata.get("backend") else ""
+    label = f"CPU: {metadata.get('cpu', 'unknown')} | GPU: {metadata.get('gpu', 'unknown')}{backend}"
     vram = metadata.get("gpu_vram_gb")
     return f"{label} | VRAM: {vram} GB" if vram else label
 
 
-def print_equipment_info(metadata: dict[str, str] | None = None) -> dict[str, str]:
+def print_equipment_info(metadata: dict[str, str] | None = None, solvers=()) -> dict[str, str]:
     """Print benchmark hardware and return the metadata used."""
-    metadata = metadata or collect_equipment_info()
+    metadata = metadata or collect_equipment_info(solvers)
     print(f"Benchmark equipment: {format_equipment_label(metadata)}")
+    for key, value in metadata.items():
+        if key.startswith("Solver: "):
+            print(f"  {key} {value}")
     return metadata
 
 
@@ -604,7 +675,7 @@ def plot_benchmark(rows: list[dict], solvers: tuple[str, ...], out_png: Path, *,
                          f"{'total time' if solver == 'qutip_cpu' else 'calculation time'}")[0]
         color = handle.get_color()
         legend_handles.append(handle)
-        is_gqis = solver == "gpu" or solver.startswith("gqis_")
+        is_gqis = base_solver(solver) == "gpu" or solver.startswith("gqis_")
         if show_startup_times and (solver.startswith("julia") or (is_gqis and show_gpu_preparation)):
             recorded = [float(r.get("prep_s", np.nan)) for r in measured]
             recorded = [p for p in recorded if np.isfinite(p) and p >= 0]

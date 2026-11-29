@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import struct
 
 import mpmath as mp
@@ -18,6 +18,11 @@ class SolverSpec:
     rhs_evaluations: int
     source: str
     parameters: tuple[float, ...] = ()
+    # Cubic Hermite mean of the fixed-step solvers, from derivatives the solver already calculates:
+    # the array holding f(y0) at #MEAN_START# ("" if none) and the order of the mean (3 when the
+    # final-time slope is taken from the start of the last step, as for LSERK4/LSERK4F).
+    initial_derivative: str = "k_tmp"
+    mean_order: int = 4
 
 
 def _float_literal(value: float) -> str:
@@ -96,6 +101,7 @@ def _rk5_source(label: str, c: tuple[float, ...],
         "",
         "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
         "            compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
+        "            #MEAN_START#",
         "            for (int step = 0; step < num_steps; ++step)",
         "            {",
         "                const float t = (float)step * dt;",
@@ -218,6 +224,7 @@ def _rk5_source(label: str, c: tuple[float, ...],
     lines.extend([
         "                if (step + 1 < num_steps)",
         "                    compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
+        "                #STEP_END_HOOK:k_tmp#",
         "                #MEAN_LINE#",
         "            }",
     ])
@@ -303,6 +310,7 @@ def _compressed_rk_source(label: str, order: int, c: tuple[float, ...],
         "",
         "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
         "            compute_drho(rho, ParX, ParY, Drive, Static, k_slot0, Const_arr);",
+        "            #MEAN_START#",
         "            for (int step = 0; step < num_steps; ++step)",
         "            {",
         "                const float t = (float)step * dt;",
@@ -363,6 +371,7 @@ def _compressed_rk_source(label: str, order: int, c: tuple[float, ...],
         "                if (step + 1 < num_steps)",
         f"                    compute_drho(rho, ParX, ParY, Drive, Static, k_slot{final_slot}, "
         "Const_arr);",
+        f"                #STEP_END_HOOK:k_slot{final_slot}#",
         "                #MEAN_LINE#",
         "            }",
     ])
@@ -385,6 +394,7 @@ def _anas5_source() -> str:
         "            float k_tmp[N], k_accum1[N], k_accum2[N], k_accum3[N], rho_tmp[N];",
         "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
         "            compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
+        "            #MEAN_START#",
         "            for (int step = 0; step < num_steps; ++step)",
         "            {",
         "                const float t = (float)step * dt;",
@@ -461,6 +471,7 @@ def _anas5_source() -> str:
         "                }",
         "                if (step + 1 < num_steps)",
         "                    compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
+        "                #STEP_END_HOOK:k_tmp#",
         "                #MEAN_LINE#",
         "            }",
     ])
@@ -478,6 +489,7 @@ def _rk4_source() -> str:
 
             compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);
             compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);
+            #MEAN_START#
             for (int step = 0; step < num_steps; ++step)
             {
                 float t_mid = ((float)step + 0.5f) * dt;
@@ -513,6 +525,7 @@ def _rk4_source() -> str:
                 }
                 if (step + 1 < num_steps)
                     compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);
+                #STEP_END_HOOK:k_tmp#
                 #MEAN_LINE#
             }"""
 
@@ -530,6 +543,7 @@ def _lserk4_source() -> str:
              "            // Carpenter-Kennedy five-stage fourth-order 2N-storage scheme.",
              "            float residual[N], k_tmp[N];",
              "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
+             "            #MEAN_START#",
              "            for (int step = 0; step < num_steps; ++step)",
              "            {",
              "                const float t = (float)step * dt;"]
@@ -541,6 +555,7 @@ def _lserk4_source() -> str:
             ])
         lines.extend([
             "                compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
+            *(["                #STAGE0_HOOK:k_tmp#"] if stage == 0 else []),
             "                #SOLVER_UNROLL#",
             "                for (int i = 0; i < N; ++i)",
             "                {",
@@ -580,6 +595,7 @@ def _lserk4f_source() -> str:
              "            float residual[N];",
              "            for (int i = 0; i < N; ++i) residual[i] = 0.0f;",
              "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
+             "            #MEAN_START#",
              "            for (int step = 0; step < num_steps; ++step)",
              "            {",
              "                const float t = (float)step * dt;"]
@@ -592,6 +608,7 @@ def _lserk4f_source() -> str:
         lines.extend([
             f"                compute_drho_lserk(rho, ParX, ParY, Drive, Static, residual, "
             f"{_float_literal(a[stage])}, dt, Const_arr);",
+            *(["                #STAGE0_HOOK:residual#"] if stage == 0 else []),
             "                #SOLVER_UNROLL#",
             "                for (int i = 0; i < N; ++i)",
             "                {",
@@ -642,6 +659,7 @@ def _ab5_start_step(step: int, derivative_in: str, derivative_out: str) -> str:
                 }}
                 if (step + 1 < num_steps)
                     compute_drho(rho, ParX, ParY, Drive, Static, {derivative_out}, Const_arr);
+                #STEP_END_HOOK:{derivative_out}#
                 #MEAN_LINE#
                 ++step;
             }}"""
@@ -675,6 +693,7 @@ def _ab5_source() -> str:
             "                        if (step + 1 < num_steps)",
             f"                            compute_drho(rho, ParX, ParY, Drive, Static, "
             f"{destination}, Const_arr);",
+            f"                        #STEP_END_HOOK:{destination}#",
             "                        break;",
             "                    }",
         ])
@@ -689,6 +708,7 @@ def _ab5_source() -> str:
             float rho_tmp[N], accum[N];
             compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);
             compute_drho(rho, ParX, ParY, Drive, Static, f0, Const_arr);
+            #MEAN_START#
             int step = 0;
 {startup}
             for (; step < num_steps; ++step)
@@ -722,26 +742,53 @@ _TSIT5_BTILDE = (-0.00178001105222577714, -0.0008164344596567469, 0.007880878010
 TSIT5A_DEFAULTS = {
     "step_rtol": 1e-5,     # per-step relative tolerance of the local error estimate
     "step_atol": 1e-5,     # per-step absolute tolerance
-    "max_substeps": 64,    # accepted + rejected steps allowed per output interval of tlist
+    "max_substeps": 64,    # accepted + rejected steps allowed per output interval of tlist (on average)
     "fp64_time": True,     # keep time in FP64, convert to FP32 only where the drive is evaluated
     "count_steps": False,  # return accepted/rejected step counts per system (timing info)
 }
 
 
-def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
-    """Adaptive Tsit5 between the uniform output points of ``tlist``.
+def _tsit5a_source(fp64_time: bool, count_steps: bool, output_cap: bool = True) -> str:
+    """Adaptive Tsit5 over segments of the uniform ``tlist`` grid.
 
-    The outer loop runs over the ``num_steps`` output intervals exactly like the fixed-step
-    solvers (traces and warmup are unchanged). Inside each interval, steps are adapted with the
-    embedded error estimate and the last one ends on the output point. Stage storage is the
-    compact fixed-step Tsit5 layout plus ``y_prev`` (state before the step, restored on
-    rejection) and ``err_acc`` (error accumulator). A rejection costs one extra RHS evaluation to
-    restore the FSAL stage. The time average is accumulated inside the loop with the trapezoid
-    rule over each accepted step, normalized to the averaging time (``#ADAPTIVE_MEAN_INIT#`` and
-    ``#ADAPTIVE_MEAN_LINE#``, filled in by the solver for the output mode).
+    With ``output_cap`` (time traces) every output interval is one segment, as with the
+    fixed-step solvers. Without it the steps cross the output times: the only segment ends are
+    the end of the warmup and the final time, where the last step stops exactly. Stage storage
+    is the compact fixed-step Tsit5 layout plus ``y_prev`` (state before the step, restored on
+    rejection) and ``err_acc`` (error accumulator); ``k1`` is copied into the stage array of
+    ``k3`` once that stage is consumed, so ``f(y_prev)`` is still available at the end of the
+    step without an extra array (and restores the FSAL stage on rejection). The time average is
+    accumulated inside the loop with the cubic Hermite rule over each accepted step,
+    ``h/2 (y0 + y1) + h^2/12 (f0 - f1)``, normalized to the averaging time
+    (``#ADAPTIVE_MEAN_INIT#`` and ``#ADAPTIVE_MEAN_LINE#``, filled in by the solver for the
+    output mode; ``in_window`` marks segments after the warmup).
     """
     c, a, b, e = _TSIT5_C, _TSIT5_A, _TSIT5_B, _TSIT5_BTILDE
     time_type = "double" if fp64_time else "float"
+    if output_cap:
+        segment_lines = [
+            "            // One segment per output interval of tlist (time traces).",
+            "            const int num_segments = num_steps;",
+            "            for (int step = 0; step < num_segments && !adaptive_failed; ++step)",
+            "            {",
+            f"                const {time_type} t_start = ({time_type})step * dt_out;",
+            f"                const {time_type} seg_len = dt_out;",
+            "                const int budget = max_substeps;",
+            "                const bool in_window = step >= warmup_steps;",
+        ]
+    else:
+        segment_lines = [
+            "            // Steps cross the output times; segments end only at the warmup end and the final time.",
+            "            const int num_segments = (warmup_steps > 0 && warmup_steps < num_steps) ? 2 : 1;",
+            "            for (int step = 0; step < num_segments && !adaptive_failed; ++step)",
+            "            {",
+            "                const int first_out = step == 0 ? 0 : warmup_steps;",
+            "                const int end_out = step == num_segments - 1 ? num_steps : warmup_steps;",
+            f"                const {time_type} t_start = ({time_type})first_out * dt_out;",
+            f"                const {time_type} seg_len = ({time_type})(end_out - first_out) * dt_out;",
+            "                const int budget = max_substeps * (end_out - first_out);",
+            "                const bool in_window = first_out >= warmup_steps;",
+        ]
     d = [[a[s][j] - b[j] for j in range(s)] for s in range(6)]  # stage offsets from the b-sum
     ind = "                    "  # inside the per-element loops
 
@@ -760,7 +807,7 @@ def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
 
     lines = [
         "            // GQIS solver: Tsit5A",
-        "            // Adaptive Tsit5 between the uniform output points of tlist.",
+        "            // Adaptive Tsit5 (embedded error estimate, cubic Hermite time average).",
         "            float k_tmp[N];",
         "            float k_accum1[N];",
         "            float k_accum2[N];",
@@ -781,14 +828,12 @@ def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
         "            compute_drives(ParX, ParY, 0.0f, Drive, Static, Const_arr);",
         "            compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
         "            #ADAPTIVE_MEAN_INIT#",
-        "            for (int step = 0; step < num_steps && !adaptive_failed; ++step)",
-        "            {",
-        f"                const {time_type} t_start = ({time_type})step * dt_out;",
+        *segment_lines,
         f"                {time_type} tau = 0;",
         "                int substeps = 0;",
-        "                while (tau < dt_out)",
+        "                while (tau < seg_len)",
         "                {",
-        f"                    const {time_type} remaining = dt_out - tau;",
+        f"                    const {time_type} remaining = seg_len - tau;",
         f"                    const bool last = ({time_type})h * 1.01 >= remaining;",
         "                    const float hs = last ? (float)remaining : h;",
         "                    const float t = (float)(t_start + tau);",
@@ -830,7 +875,8 @@ def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
         "                    }",
         *drives(3),
         "                    compute_drho(rho_tmp, ParX, ParY, Drive, Static, k_accum3, Const_arr);",
-        "                    // k4: form Y5 and fold k1..k4 into the combination still needed by Y6.",
+        "                    // k4: form Y5, fold k1..k4 into the combination still needed by Y6 and keep",
+        "                    // k1 = f(y_prev) in the consumed k3 storage (Hermite mean, rejection restore).",
         "                    #SOLVER_UNROLL#",
         "                    for (int i = 0; i < N; ++i)",
         "                    {",
@@ -845,6 +891,7 @@ def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
                             declaration=True, indent=ind),
         f"{ind}rho_tmp[i] = fmaf(hs, stage_sum, rho[i]);",
         f"{ind}k_tmp[i] = future6;",
+        f"{ind}k_accum2[i] = k1;",
         "                    }",
         *drives(4),
         "                    compute_drho(rho_tmp, ParX, ParY, Drive, Static, k_accum1, Const_arr);",
@@ -880,20 +927,20 @@ def _tsit5a_source(fp64_time: bool, count_steps: bool) -> str:
         "                    if (err_norm <= 1.0f)",
         "                    {",
         "                        ++accepted_steps;",
-        "                        const float avg_weight = 0.5f * hs * inv_avg_time;  // trapezoid",
+        "                        // Cubic Hermite weights: h/2 (y0 + y1) + h^2/12 (f0 - f1).",
+        "                        const float avg_weight = 0.5f * hs * inv_avg_time;",
+        "                        const float hermite_weight = hs * hs * (inv_avg_time / 12.0f);",
         "                        #ADAPTIVE_MEAN_LINE#",
-        "                        tau = last ? dt_out : tau + hs;",
+        "                        tau = last ? seg_len : tau + hs;",
         "                        h = last ? fmax(h, hs * factor) : hs * factor;",
         "                    }",
         "                    else",
         "                    {",
         "                        ++rejected_steps;",
-        "                        for (int i = 0; i < N; ++i) rho[i] = y_prev[i];",
+        "                        for (int i = 0; i < N; ++i) { rho[i] = y_prev[i]; k_tmp[i] = k_accum2[i]; }",
         "                        h = hs * factor;",
-        "                        compute_drives(ParX, ParY, t, Drive, Static, Const_arr);",
-        "                        compute_drho(rho, ParX, ParY, Drive, Static, k_tmp, Const_arr);",
         "                    }",
-        "                    if (++substeps > max_substeps)",
+        "                    if (++substeps > budget)",
         "                    {",
         "                        adaptive_failed = true;  // reported as a non-finite result",
         "                        for (int i = 0; i < N; ++i) rho[i] = __int_as_float(0x7fc00000);",
@@ -992,22 +1039,22 @@ def _fitted_solver_parameters(name: str, frequency: float | None,
 
 _SOLVERS = {
     "rk4": SolverSpec("rk4", "RK4", 4, 4, _rk4_source()),
-    "lserk4": SolverSpec("lserk4", "LSRK4", 4, 5, _lserk4_source()),
-    "lserk4f": SolverSpec("lserk4f", "LSRK4F", 4, 5, _lserk4f_source()),
+    "lserk4": SolverSpec("lserk4", "LSRK4", 4, 5, _lserk4_source(), initial_derivative="", mean_order=3),
+    "lserk4f": SolverSpec("lserk4f", "LSRK4F", 4, 5, _lserk4f_source(), initial_derivative="", mean_order=3),
     "dp5": SolverSpec("dp5", "DP5", 5, 6,
                       _rk5_source("DP5", _DP5_C, _DP5_A, _DP5_B)),
-    "ab5": SolverSpec("ab5", "AB5", 5, 1, _ab5_source()),
+    "ab5": SolverSpec("ab5", "AB5", 5, 1, _ab5_source(), initial_derivative="f0"),
     "anas5": SolverSpec("anas5", "Anas5", 5, 6, _anas5_source()),
     "tsit5": SolverSpec("tsit5", "Tsit5", 5, 6,
                         _rk5_source("Tsit5", _TSIT5_C, _TSIT5_A, _TSIT5_B)),
     "alshina6": SolverSpec(
         "alshina6", "Alshina6", 6, 7,
         _compressed_rk_source("Alshina6", 6, _ALSHINA6_C, _ALSHINA6_A,
-                              _ALSHINA6_B, pivot=4)),
+                              _ALSHINA6_B, pivot=4), initial_derivative="k_slot0"),
     "dop853": SolverSpec(
         "dop853", "DOP853", 8, 12,
         _compressed_rk_source("DOP853", 8, _DOP853_C, _DOP853_A,
-                              _DOP853_B, pivot=7)),
+                              _DOP853_B, pivot=7), initial_derivative="k_slot0"),
     # Source generated on request in get_solver_spec (it depends on adaptive_options).
     "tsit5a": SolverSpec("tsit5a", "Tsit5A", 5, 6, ""),
 }
@@ -1040,20 +1087,22 @@ def normalize_solver_name(solver: str) -> str:
 
 def get_solver_spec(solver: str, *, frequency: float | None = None,
                     step_size: float | None = None, adaptive_options: dict | None = None,
-                    fp64: bool = False) -> SolverSpec:
-    """Return normalized metadata and the sole CUDA fragment to compile."""
+                    fp64: bool = False, output_cap: bool = True) -> SolverSpec:
+    """Return normalized metadata and the sole CUDA fragment to compile.
+
+    ``output_cap`` (tsit5a only): end a step at every output time of ``tlist`` (time traces);
+    otherwise the steps cross them and only the warmup end and the final time are hit exactly.
+    """
     spec = _SOLVERS[normalize_solver_name(solver)]
     if spec.name == "tsit5a":
-        return _tsit5a_spec(spec, adaptive_options, step_size, fp64)
+        return _tsit5a_spec(spec, adaptive_options, step_size, fp64, output_cap)
     if adaptive_options:
         raise ValueError("adaptive_options apply only to solver='tsit5a'.")
-    parameters = _fitted_solver_parameters(spec.name, frequency, step_size)
-    return SolverSpec(spec.name, spec.label, spec.order, spec.rhs_evaluations,
-                      spec.source, parameters)
+    return replace(spec, parameters=_fitted_solver_parameters(spec.name, frequency, step_size))
 
 
 def _tsit5a_spec(spec: SolverSpec, adaptive_options: dict | None, step_size: float | None,
-                 fp64: bool) -> SolverSpec:
+                 fp64: bool, output_cap: bool = True) -> SolverSpec:
     """Tsit5A source variant and kernel parameters (rtol, atol, max_substeps, dt low part)."""
     options = dict(TSIT5A_DEFAULTS)
     unknown = set(adaptive_options or {}) - set(options)
@@ -1070,7 +1119,7 @@ def _tsit5a_spec(spec: SolverSpec, adaptive_options: dict | None, step_size: flo
     dt_low = 0.0
     if step_size is not None and not fp64:
         dt_low = float(step_size) - struct.unpack("f", struct.pack("f", float(step_size)))[0]
-    source = _tsit5a_source(bool(options["fp64_time"]), bool(options["count_steps"]))
+    source = _tsit5a_source(bool(options["fp64_time"]), bool(options["count_steps"]), bool(output_cap))
     return SolverSpec(spec.name, spec.label, spec.order, spec.rhs_evaluations, source,
                       (rtol, atol, float(max_substeps), dt_low))
 

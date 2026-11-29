@@ -258,7 +258,8 @@ def run_gpu_gate_map(settings: dict, *, regime: str | None = None,
                            rho0_var_arrays={theta: theta_list, phi: phi_list}, rho0=rho0,
                            output_mode="final_rho", timings=bool(settings["timings"]),
                            solver=settings["solver"],
-                           calibrate_timesteps=settings["calibrate_timesteps"])  # None uses tlist as given.
+                           calibrate_timesteps=settings["calibrate_timesteps"],  # None uses tlist as given.
+                           backend=settings["backend"], device=settings["device"])  # printed once
     solver_elapsed = time.perf_counter() - solver_start
     error, avg_fidelity, avg_error = compute_error_map(final_rho, theta_list, phi_list, plan)
     return {
@@ -397,6 +398,8 @@ def user_settings() -> dict:
         # "calibrate_timesteps": dict(rms_atol=1e-3, max_atol=1e-2, sample_stride=8),
         # rms_atol / max_atol: allowed RMS / maximum error of the resulting values all over the map.
         # sample_stride: test grid subsampling coefficient.
+        "backend": "auto",  # "auto" (CUDA, else OpenCL), "cuda" or "opencl".
+        "device": None,  # None: fastest; "GPU", "CPU", index or name part (list: gqis.list_devices()).
         # Rabi settings.
         "omega": 1.0,  # Rabi angular frequency
         "gaussian_duration_factor": 4.0,

@@ -4,14 +4,15 @@ title: "GPU Quantum Interferometry Solver (GQIS)"
 authors:
   - family-names: "Ivakhnenko"
     given-names: "Oleh"
-version: "0.3.0"
-date-released: "2026-11-27"
-abstract: "GQIS converts symbolic Lindblad models and general ordinary differential equations into CUDA kernels for large sweeps over parameters and initial conditions, with selectable integrators of fixed and adaptive step size, outputs of the final state and the time average, and optional sampled time evolution."
+version: "0.4.0"
+date-released: "2026-11-29"
+abstract: "GQIS converts symbolic Lindblad models and general ordinary differential equations into GPU kernels, run through CUDA or OpenCL, for large sweeps over parameters and initial conditions, with selectable integrators of fixed and adaptive step size, outputs of the final state and the time average, and optional sampled time evolution."
 keywords:
   - quantum interferometry
   - Lindblad master equation
   - ordinary differential equations
   - CUDA
+  - OpenCL
   - GPU
   - SymPy
   - CuPy

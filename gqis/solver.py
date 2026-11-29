@@ -3,6 +3,7 @@
 This module converts symbolic Lindblad right-hand side (RHS) expressions into
 NVIDIA CUDA code, compiles them with CuPy and NVIDIA Runtime Compilation
 (NVRTC), and executes parameter sweeps on a graphics processing unit (GPU).
+Without a CUDA device the same code runs through OpenCL (``opencl_backend``).
 """
 
 import os
@@ -13,7 +14,6 @@ import warnings
 from dataclasses import dataclass, field
 from string import Template
 
-import cupy as cp
 import numpy as np
 import sympy as sp
 from sympy.printing.c import C99CodePrinter
@@ -23,6 +23,11 @@ from ._options import OPTION_GROUPS, apply_option_groups
 from .cuda_solvers import TSIT5A_DEFAULTS, get_solver_spec, normalize_solver_name
 
 try:
+    import cupy as cp
+except ImportError:  # OpenCL-only installation
+    cp = None
+
+try:
     import winsound
 except ImportError:
     winsound = None
@@ -30,6 +35,7 @@ except ImportError:
 # Independent caches let several integrators share one generated symbolic RHS.
 _RHS_CODE_CACHE = {}
 _KERNEL_CACHE = {}
+_BACKEND_CACHE = {}  # (backend, device) -> selected backend and device
 # Accepted time steps from calibrate_timesteps, kept separately from compiled kernels.
 _TIMESTEP_CALIBRATION_CACHE = {}
 
@@ -78,6 +84,120 @@ def _play_notification_beep(kind):
             winsound.Beep(1175, 180)
     except RuntimeError:
         print("\a", end="", flush=True)
+
+
+def _cuda_device_names():
+    """Names of the CUDA devices CuPy can use; empty without CuPy, driver or device."""
+    if cp is None:
+        return []
+    try:
+        count = int(cp.cuda.runtime.getDeviceCount())
+        return [cp.cuda.runtime.getDeviceProperties(i)["name"].decode() for i in range(count)]
+    except Exception:  # CuPy raises its own error types when no driver or device is present
+        return []
+
+
+def list_devices():
+    """Print the CUDA and OpenCL devices with the indices accepted by ``device``; return them as
+    (backend, index, name, kind) tuples. "default" marks the device that backend="auto" uses."""
+    rows = [("cuda", i, name, "GPU") for i, name in enumerate(_cuda_device_names())]
+    opencl_default = None
+    try:
+        from . import opencl_backend
+        cl = opencl_backend._import_pyopencl()
+        devices = opencl_backend.list_devices()
+        opencl_default = opencl_backend.select_device() if devices else None
+        rows += [("opencl", i, opencl_backend.device_name(d), "CPU" if d.type & cl.device_type.CPU else "GPU")
+                 for i, d in enumerate(devices)]
+    except ImportError:
+        devices = []
+    auto = (("cuda", cp.cuda.Device().id) if any(r[0] == "cuda" for r in rows)
+            else ("opencl", devices.index(opencl_default)) if opencl_default is not None else None)
+    for backend, title in (("cuda", "CUDA"), ("opencl", "OpenCL")):
+        found = [r for r in rows if r[0] == backend]
+        print(f"{title} devices (backend=\"{backend}\"):{'' if found else ' none'}")
+        for _, index, name, kind in found:
+            print(f"  [{index}] {name} ({kind}){'  default' if auto == (backend, index) else ''}")
+    print('device=: index, part of the name, or "GPU" / "CPU" for the fastest of that type.')
+    return rows
+
+
+def select_backend(backend="auto", device=None):
+    """Return (backend, device, device name) that a solve call with these arguments uses.
+
+    Arguments as in mesolve_2D: backend "auto" (CUDA if a CUDA device works, otherwise OpenCL), "cuda" or
+    "opencl"; device None (CUDA: the current CuPy device, by default the fastest; OpenCL: the fastest by
+    ``opencl_backend.estimated_throughput``), "GPU" / "CPU" (the fastest of that type; "GPU" with CUDA as
+    None), an index, or part of the device name. With "auto", a name that matches no CUDA device, and
+    "CPU", are looked up among the OpenCL devices.
+    Returned: backend "cuda" or "opencl"; device the CUDA index (None: the current CuPy device) or the
+    pyopencl device, e.g. to draw results on the same device (Example 06).
+    The chosen backend and device are printed once per setting; ``gqis.report_backend = False`` switches
+    this off.
+    """
+    key = (backend, device)
+    if key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[key]
+    if backend not in {"auto", "cuda", "opencl"}:
+        raise ValueError("backend must be 'auto', 'cuda' or 'opencl'.")
+    kind = device.upper() if isinstance(device, str) and device.upper() in ("GPU", "CPU") else None
+    if kind == "CPU" and backend == "cuda":
+        raise ValueError("CUDA has no CPU device; use backend='opencl' (or 'auto') with device='CPU'.")
+    names = _cuda_device_names() if backend != "opencl" and kind != "CPU" else []
+    if backend == "cuda" and not names:
+        raise RuntimeError("No CUDA device found: install CuPy (gqis[cuda12]) and an NVIDIA driver, "
+                           "or use backend='opencl'.")
+    index = None
+    if names:
+        if device is None or kind == "GPU":
+            index = cp.cuda.Device().id
+        elif isinstance(device, (int, np.integer)):
+            if not 0 <= device < len(names):
+                raise ValueError(f"CUDA device index {device} is out of range 0..{len(names) - 1}.")
+            index = int(device)
+        else:
+            index = next((i for i, name in enumerate(names) if str(device).lower() in name.lower()), None)
+            if index is None and backend == "cuda":
+                raise ValueError(f"No CUDA device matches {device!r}. Available: {names}.")
+    if index is not None:
+        # None keeps following the current CuPy device; an explicit device is selected in each call.
+        selected = ("cuda", None if device is None or kind else index, names[index])
+    else:
+        from . import opencl_backend
+        try:
+            cl_device = opencl_backend.select_device(device)
+        except (ImportError, RuntimeError) as exc:
+            if backend == "opencl":
+                raise
+            raise RuntimeError("No suitable backend found: no CUDA device and no OpenCL device. Install "
+                               "gqis[cuda12] (NVIDIA) or gqis[opencl] together with a GPU or CPU OpenCL "
+                               f"driver ({exc})") from exc
+        selected = ("opencl", cl_device, opencl_backend.device_name(cl_device))
+    from . import report_backend
+    if report_backend:
+        print(f"GQIS backend: {'CUDA' if selected[0] == 'cuda' else 'OpenCL'} on {selected[2]}"
+              f"{' (selected automatically)' if backend == 'auto' else ''}.")
+    _BACKEND_CACHE[key] = selected
+    return selected
+
+
+def _to_host(array):
+    """NumPy copy of a CuPy or pyopencl device array; other arrays unchanged."""
+    if cp is not None and isinstance(array, cp.ndarray):
+        return cp.asnumpy(array)
+    return array.get() if type(array).__module__.startswith("pyopencl") else np.asarray(array)
+
+
+def _to_output_device(result, args):
+    """Move a host result to the device of the call when return_device is requested."""
+    if not args["return_device"]:
+        return result
+    backend, device, _ = select_backend(args["backend"], args["device"])
+    if backend == "cuda":
+        return cp.asarray(result)
+    import pyopencl.array as cl_array
+    from .opencl_backend import context_and_queue
+    return cl_array.to_device(context_and_queue(device)[1], np.ascontiguousarray(result))
 
 
 def _resolve_generated_kernel_path(actual_kernel_save):
@@ -630,11 +750,13 @@ def _symbol_pattern(name):
     return re.compile(r"(?<![0-9A-Za-z_])" + re.escape(name) + r"(?![0-9A-Za-z_])")
 
 
-def _emit_cuda_ode_code(plan):
+def _emit_cuda_ode_code(plan, with_rate=False):
     """Print an ``_optimize_ode_rhs`` plan as CUDA code fragments.
 
     Returns ``(static_lines, drive_lines, drive_alias_lines, drho_lines, mean_line,
     final_line, static_syms, drive_syms, hoisted_syms)`` for the CUDA kernel template.
+    ``with_rate=True`` appends ``rate_line``: the rate of change of the observable along the
+    state derivative ``dydt[i]`` (used by the cubic Hermite time average of tsit5a).
     """
     drho_lines = _print_cse_blocks(plan["blocks"])
     drive_syms = list(plan["drive_plan"][0])
@@ -678,6 +800,12 @@ def _emit_cuda_ode_code(plan):
     mean_im = my_ccode(plan["mean_exprs"][1])
     mean_line = f"avg.x += {mean_re}; avg.y += {mean_im};"
     final_line = f"avg.x = {mean_re}; avg.y = {mean_im};"
+    # d(observable)/dt along the state derivative: sum_i d(obs)/d(rho[i]) * dydt[i].
+    states = sorted({s for e in plan["mean_exprs"] for s in e.free_symbols
+                     if re.fullmatch(r"rho\[\d+\]", str(s))}, key=lambda s: int(str(s)[4:-1]))
+    rates = [sp.Add(*(sp.diff(e, s) * sp.Symbol("dydt" + str(s)[3:], real=True) for s in states))
+             for e in plan["mean_exprs"]]
+    rate_line = f"avg.x = {my_ccode(rates[0])}; avg.y = {my_ccode(rates[1])};"
 
     # Replace Drive/static symbols and hoisted temporaries, then runtime constants
     # (Const_arr[idx]), in the RHS/mean with array accesses.
@@ -690,14 +818,16 @@ def _emit_cuda_ode_code(plan):
         drive_lines = [pat.sub(repl, line) for line in drive_lines]
         mean_line = pat.sub(repl, mean_line)
         final_line = pat.sub(repl, final_line)
+        rate_line = pat.sub(repl, rate_line)
 
     # Apply float/sinf/cosf/etc normalizations.
     static_lines = tidy_c_lines(static_lines) if static_lines else []
     drive_lines = tidy_c_lines(drive_lines) if drive_lines else []
     drho_lines = tidy_c_lines(drho_lines) if drho_lines else []
     # compute_drho needs no alias lines (they are merged into compute_drives).
-    return (static_lines, drive_lines, [], drho_lines, mean_line, final_line,
-            static_syms, drive_syms, hoisted_syms)
+    result = (static_lines, drive_lines, [], drho_lines, mean_line, final_line,
+              static_syms, drive_syms, hoisted_syms)
+    return result + (rate_line,) if with_rate else result
 
 
 def cse_emit_c_lines(drho_exprs, rho_syms, *, batch_size=None, do_simplify=True,
@@ -900,13 +1030,14 @@ def _print_timings(api_name, info, mode):
     ode = {"miss": "new ODE", "hit": "reused ODE", "provided": "compiled ODE"}[info["cached_rhs"]]
     kernel = "new kernel" if info["cached_kernel"] == "miss" else "reused kernel"
     preparation, gpu, total = info["rhs_stage_s"], info["gpu_kernel_s"], info["total_s"]
+    device = "GPU" if info["backend"] == "cuda" else f"OpenCL ({info['device']})"
 
     def show(seconds):
         return f"{seconds * 1e3:.1f} ms" if seconds < 1.0 else f"{seconds:.2f} s"
 
     if mode != "full":
         print(f"{api_name}: preparation {show(preparation)} ({ode}, {kernel}), "
-              f"GPU {show(gpu)}, total {show(total)}")
+              f"{device} {show(gpu)}, total {show(total)}")
         return
     stages = [("symbolic ODE", info["ode_prepare_s"]), ("optimization", info["ode_optimize_s"]),
               ("CUDA code", info["code_emit_s"]), ("kernel build", info["kernel_build_s"])]
@@ -917,7 +1048,8 @@ def _print_timings(api_name, info, mode):
     for i, (name, seconds) in enumerate(stages):
         sign = "(" if i == 0 else "+"
         rows.append((f"  {sign} {name}", seconds, " )" if i == len(stages) - 1 else ""))
-    rows += [("  GPU calculation", gpu, ""),
+    rows += [("  GPU calculation", gpu, "") if info["backend"] == "cuda" else
+             ("  calculation", gpu, f"   {device}"),
              ("  other", max(0.0, total - preparation - gpu), "   transfer and checks"),
              ("  total", total, "")]
     print(f"{api_name} timings ({info['solver']}):")
@@ -1002,7 +1134,8 @@ def _timestep_calibration_key(args, settings):
         adaptive = (atol / rtol if rtol > 0.0 else np.inf, int(options["max_substeps"]),
                     bool(options["fp64_time"]), settings["min_step_tol"])
     return ("timestep_calibration_v3", *model, sweep_symbols, solver, adaptive,
-            bool(args["fp64"]), args["output_mode"], float(args["warmup_time"]), args["_ode_size"],
+            bool(args["fp64"]), args["output_mode"], float(args["warmup_time"]), args["mean_interpolation"],
+            args["_ode_size"],
             *(settings[name] for name in ("rms_atol", "rms_rtol", "max_atol", "max_rtol",
                                           "sample_stride", "max_steps", "bisection_steps",
                                           "full_grid_bisection")))
@@ -1057,6 +1190,8 @@ def _undersampled_arguments(args, stride):
                 test[name][sym] = pick(values, axes[-1])
     if args["rho0_values"] is not None:
         values = args["rho0_values"]
+        if type(values).__module__.startswith("pyopencl"):
+            values = values.get()  # pyopencl arrays have no index-array selection
         values = values if hasattr(values, "ndim") else np.asarray(values)
         values = values[axes[0]] if axes else values
         test["rho0_values"] = values[:, axes[1]] if values.ndim == 3 and len(axes) > 1 else values
@@ -1088,10 +1223,15 @@ def _calibrate_timestep(args, settings, base_steps, duration):
         factor, order = 10.0, 1
         base, x_limit, label = 1.0 / _step_tolerance(args), 1.0 / settings["min_step_tol"], "step_tol"
     else:
-        # The mean is a right-endpoint average over the steps: first order in the step size,
-        # whatever the order of the method, so its error estimate uses order 1.
+        # The mean converges at fourth order with cubic Hermite interpolation (at most the method order) and
+        # at first order with the right-endpoint average of "piecewise_constant", whatever the method.
         mean = args.get("output_mode") in ("mean", "mean_state") and float(args.get("warmup_time", 0.0)) < 1.0
-        factor, order = 2, (1 if mean else get_solver_spec(args["solver"]).order)
+        order = get_solver_spec(args["solver"]).order
+        if mean:
+            spec = get_solver_spec(args["solver"])
+            interpolation = args.get("mean_interpolation", "cubic_hermite")
+            order = {"cubic_hermite": min(order, spec.mean_order), "linear": min(order, 2)}.get(interpolation, 1)
+        factor = 2
         base, x_limit, label = base_steps, settings["max_steps"], "steps"
 
     def value(x):
@@ -1291,10 +1431,16 @@ def _solve_with_timestep_calibration(args):
         start_text = f"{base_steps} steps"
         chosen_text = f"{chosen} steps"
     configure(chosen)
-    if info is not None and args["timings"]:
+    from . import report_calibration
+    if info is not None and (args["timings"] or (report_calibration and info["status"] == "converged")):
         tested = info["tested"]
         last = f"; last RMS/max change {tested[-1]['rms']:.2e}/{tested[-1]['max']:.2e}" if tested else ""
-        print(f"calibrate_timesteps: {chosen_text} ({info['status']}), tested from "
+        if not adaptive:
+            frequency = args.get("solver_frequency")
+            per_period = (f", {chosen * 2.0 * np.pi / (float(frequency) * duration):.4g} per period"
+                          if frequency else "")
+            chosen_text = f"{chosen} steps, dt {duration / chosen:.4g}{per_period}"
+        print(f"GQIS calibrate_timesteps: {chosen_text} ({info['status']}); tested from "
               f"{start_text} on {info['test_grid'][0]}x{info['test_grid'][1]} points in "
               f"{info['calibration_s']:.2f}s{last}")
 
@@ -1306,7 +1452,7 @@ def _solve_with_timestep_calibration(args):
         if not np.all(np.isfinite(result)) and not args["ignore_non_finite_output"]:
             raise RuntimeError("Non-finite values detected in mesolve_2D output. Try reducing dt "
                                "(increase time samples) or check model parameters/RHS.")
-        return cp.asarray(result) if args["return_device"] else result
+        return _to_output_device(result, args)
     # A value coarsened below the doubling result is tested only on undersampled points; if the
     # full grid is unstable somewhere, fall back to the doubling result and store that value.
     if info is not None:
@@ -1318,8 +1464,7 @@ def _solve_with_timestep_calibration(args):
     result = _solve_symbolic_system(**run_args)
     if fallback:
         values = result[0] if isinstance(result, tuple) else result
-        xp = cp if args["return_device"] else np
-        if not bool(xp.all(xp.isfinite(values))):
+        if not bool(np.all(np.isfinite(_to_host(values)))):
             new_text = f"step tolerance {doubling:.2e}" if adaptive else f"{doubling} steps"
             warnings.warn(f"calibrate_timesteps: {chosen_text} passed on the test points but gave non-finite "
                           f"values on the full grid; using {new_text} instead.",
@@ -1653,7 +1798,7 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
         return compiled.emitted[key], 0.0, False
     start = time.time()
     (static_lines, drive_lines, _alias_lines, drho_lines, mean_line, final_line,
-     static_syms, drive_syms, hoisted_syms) = _emit_cuda_ode_code(compiled.plan)
+     static_syms, drive_syms, hoisted_syms, rate_line) = _emit_cuda_ode_code(compiled.plan, with_rate=True)
     state_size, rho0_exprs = compiled.state_size, compiled.rho0_exprs
     if uses_rho0_values:
         init_lines = [f"rho[{i}] = Rho0_arr[(size_t)result_idx * N + {i}];"
@@ -1669,7 +1814,7 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
             init_lines = [pat.sub(f"Const_arr[{idx}]", line) for line in init_lines]
         init_lines = tidy_c_lines(init_lines)
         used_const_indices = _collect_used_const_indices(init_lines, static_lines, drive_lines,
-                                                         drho_lines, mean_line, final_line)
+                                                         drho_lines, mean_line, final_line, rate_line)
         if used_const_indices:
             full_idx = list(range(len(compiled.runtime_const_syms)))
             if used_const_indices != full_idx:
@@ -1680,11 +1825,12 @@ def _emit_cuda_rhs(compiled, uses_rho0_values, reuse=True):
                 drho_lines = [_remap_const_indices(line, idx_map) for line in drho_lines]
                 mean_line = _remap_const_indices(mean_line, idx_map)
                 final_line = _remap_const_indices(final_line, idx_map)
+                rate_line = _remap_const_indices(rate_line, idx_map)
     else:
         init_lines = tidy_c_lines(init_lines)
     fragments = {"static_lines": tuple(static_lines), "drive_lines": tuple(drive_lines),
                  "drho_lines": tuple(drho_lines), "mean_line": mean_line,
-                 "final_line": final_line, "static_syms": tuple(static_syms),
+                 "final_line": final_line, "rate_line": rate_line, "static_syms": tuple(static_syms),
                  "drive_syms": tuple(drive_syms), "hoisted_syms": tuple(hoisted_syms),
                  "init_lines": tuple(init_lines), "used_const_indices": tuple(used_const_indices)}
     if reuse:
@@ -1718,12 +1864,12 @@ def mesolve_2D(H, Drive=None, Col_Ops=None, mean_operator=None, tlist=None,
                cse_batch_size=None, cse_simplify=False, hoist_rho_independent=True,
                symbolic_workers="auto", max_symbolic_workers=None,
                nvrtc_options=(), timings=False, return_timing_info=False, warmup_time=0.0,
-               rho0=None, rho0_var_arrays=None, rho0_values=None,
+               mean_interpolation="cubic_hermite", rho0=None, rho0_var_arrays=None, rho0_values=None,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
-               t_in=0.0, return_device=False, calibrate_timesteps=None, consts=None, initial=None, output=None,
-               solver_options=None, codegen=None, diagnostics=None):
+               t_in=0.0, return_device=False, calibrate_timesteps=None, backend="auto", device=None,
+               consts=None, initial=None, output=None, solver_options=None, codegen=None, diagnostics=None):
     args = dict(locals())
     groups = {name: args.pop(name) for name in OPTION_GROUPS}
     args, _ = apply_option_groups(mesolve_2D, args, groups)
@@ -1746,12 +1892,12 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                cse_batch_size=None, cse_simplify=False, hoist_rho_independent=True,
                symbolic_workers="auto", max_symbolic_workers=None,
                nvrtc_options=(), timings=False, return_timing_info=False, warmup_time=0.0,
-               rho0=None, rho0_var_arrays=None, rho0_values=None,
+               mean_interpolation="cubic_hermite", rho0=None, rho0_var_arrays=None, rho0_values=None,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
-               t_in=0.0, return_device=False, calibrate_timesteps=None, compiled_rhs=None,
-               _ode_size=None, _state_trace=False, _time_trace_offset=0):
+               t_in=0.0, return_device=False, calibrate_timesteps=None, backend="auto", device=None,
+               compiled_rhs=None, _ode_size=None, _state_trace=False, _time_trace_offset=0):
     """
     Solve a Lindblad master equation over a two-dimensional parameter sweep on GPU.
 
@@ -1767,8 +1913,15 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         mean_operator: Symbolic operator whose expectation value is returned.
         t_in: Absolute initial time; drive stages use t_in plus elapsed stage time.
             Zero and nonzero values share the same symbolic RHS and compiled kernel.
-        return_device: Return CuPy output arrays instead of NumPy arrays. Device
+        return_device: Return CuPy output arrays instead of NumPy arrays (CUDA backend). Device
             rho0_values can be reused directly; finite checks synchronize a scalar.
+        backend: "auto" (default) uses CUDA when a CUDA device works and otherwise OpenCL,
+            with a one-time note naming the device; "cuda" or "opencl" selects one. Both run the
+            same generated kernel (OpenCL needs ``pyopencl``: ``pip install gqis[opencl]``).
+        device: None selects the fastest device (CUDA: the current CuPy device, device 0 by
+            default; OpenCL: estimated from compute units, clock and vector width), an integer
+            its index, a string part of its name (e.g. "gfx1036"). With backend="auto", a
+            name that matches no CUDA device is looked up among the OpenCL devices.
         tlist: Uniform, strictly increasing elapsed time samples beginning at zero. A
             list of ``M`` samples defines ``M - 1`` fixed solver intervals.
         var_arrays: Dict containing one or two sweep arrays, mapped to ParX/ParY
@@ -1802,7 +1955,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             Anas5(w) is frequency-fitted for a known dominant frequency; AB5 is
             a low-RHS-cost multistep method with a smaller stability region.
             These use the supplied uniform time step. ``tsit5a`` adapts its step
-            between the ``tlist`` output times (see ``adaptive_options``).
+            size (see ``adaptive_options``).
         solver_frequency: Non-negative angular-frequency estimate used by the
             fixed-step Anas5(w) method. Its coefficient is computed from
             ``solver_frequency * dt`` before launch and remains constant during
@@ -1812,12 +1965,13 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             error for other solvers). Keys and defaults in
             ``gqis.cuda_solvers.TSIT5A_DEFAULTS``: ``step_rtol``/``step_atol`` (1e-5, per-step
             local error tolerances, much stricter than the accuracy of the final result),
-            ``max_substeps`` (64 accepted + rejected steps per output interval; exceeding it gives
+            ``max_substeps`` (64 accepted + rejected steps per output interval on average; exceeding it gives
             a non-finite result), ``fp64_time`` (True: time kept in FP64 and converted to FP32
             only for the drive) and ``count_steps`` (False; True adds per-system accepted and
-            rejected step counts to the timing info as ``adaptive_steps``). With tsit5a,
-            ``tlist`` sets the output points: steps adapt inside each interval and end on them,
-            and ``mean`` outputs are averaged over the adaptive steps weighted by their length.
+            rejected step counts to the timing info as ``adaptive_steps``). With tsit5a, steps
+            cross the ``tlist`` output times and end exactly at the warmup end and the final time;
+            with a time trace they end on every output time. ``mean`` outputs integrate over the
+            accepted steps with the cubic Hermite rule.
         unroll: If True, add ``#pragma unroll`` to solver vector loops. False
             leaves unrolling to NVRTC, which is the default for safer register
             use as the Hilbert-space dimension grows.
@@ -1829,7 +1983,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             ``max_symbolic_workers`` from Hilbert dimension 10 and one process below it
             (starting processes costs about 1-2 s); an integer sets the number. The generated
             equations are the same. ``max_symbolic_workers``: ``None`` means half the logical CPUs.
-        nvrtc_options: Additional NVIDIA Runtime Compilation (NVRTC) options.
+        nvrtc_options: Additional NVIDIA Runtime Compilation (NVRTC) options (CUDA backend).
         timings: True or "compact" prints one line with the preparation, GPU and
             total time; "full" prints every preparation stage on its own line.
         return_timing_info: If True, collect and return a timing dict together
@@ -1837,6 +1991,10 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         warmup_time: Initial fraction [0, 1] of time excluded from the time
             average. This suppresses transient dependence on the initial state;
             it does not shorten the simulated evolution.
+        mean_interpolation: Interpolation between steps for "mean" outputs: "cubic_hermite"
+            (default; values and time derivatives at both step ends, fourth order), "linear"
+            (trapezoidal rule, second order) or "piecewise_constant" (value at the end of each step,
+            first order). Before 0.4.0, fixed-step solvers used "piecewise_constant" and tsit5a "linear".
         rho0: Optional ``N x N`` symbolic initial density matrix or reduced rho
             vector with ``N*N - 1`` real components.
             It may contain symbols swept through ``var_arrays`` or
@@ -1913,8 +2071,8 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         raise ValueError("t_in must be finite.")
     scalar_type = "double" if fp64 else "float"
     complex_type = "double2" if fp64 else "float2"
-    scalar_dtype = cp.float64 if fp64 else cp.float32
-    complex_dtype = cp.complex128 if fp64 else cp.complex64
+    scalar_dtype = np.float64 if fp64 else np.float32
+    complex_dtype = np.complex128 if fp64 else np.complex64
 
     var_arrays = {} if var_arrays is None else dict(var_arrays)
     rho0_var_arrays = {} if rho0_var_arrays is None else dict(rho0_var_arrays)
@@ -1967,7 +2125,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     uniform_dt_host = float((tlist_host[-1] - tlist_host[0]) / (num_t_host - 1))
     solver_spec = get_solver_spec(solver, frequency=solver_frequency,
                                   step_size=uniform_dt_host, adaptive_options=adaptive_options,
-                                  fp64=fp64)
+                                  fp64=fp64, output_cap=bool(return_time_trace))
     if not np.isclose(tlist_host[0], 0.0, rtol=0.0, atol=storage_tolerance):
         raise ValueError("tlist must begin at zero; the CUDA kernel derives stage times from the "
                          "step index.")
@@ -1980,6 +2138,8 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     warmup_time = float(warmup_time)
     if warmup_time < 0.0 or warmup_time > 1.0:
         raise ValueError("warmup_time must be within [0, 1].")
+    if mean_interpolation not in ("cubic_hermite", "linear", "piecewise_constant"):
+        raise ValueError("mean_interpolation must be 'cubic_hermite', 'linear' or 'piecewise_constant'.")
     warmup_steps_host = int(np.floor(warmup_time * num_steps_host))
     if warmup_time >= 1.0:
         warmup_steps_host = num_steps_host
@@ -2018,6 +2178,9 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
 
     if timings not in (False, None, True, "compact", "full"):
         raise ValueError("timings must be False, True, 'compact' or 'full'.")
+    backend_name, backend_device, device_label = select_backend(backend, device)
+    if backend_name == "cuda" and backend_device is not None:
+        cp.cuda.Device(backend_device).use()
     collect_timings = bool(timings or return_timing_info)
     total_start = time.time() if collect_timings else 0.0
     rhs_stage_start = time.time() if collect_timings else 0.0
@@ -2052,11 +2215,12 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     template_mtime = (os.path.getmtime(kernel_template_file)
                       if os.path.exists(kernel_template_file) else None)
     cache_key = (
-        "kernel_v9", compiled.cache_key, bool(uses_rho0_values), effective_output_mode,
+        "kernel_v11", compiled.cache_key, bool(uses_rho0_values), effective_output_mode, mean_interpolation,
         warmup_steps_host, solver_spec.name, bool(unroll), bool(fp64),
         solver_spec.source if solver_spec.name == "tsit5a" else "",  # adaptive_options variant
         return_time_trace, _state_trace, kernel_template_file, template_mtime,
         tuple(nvrtc_options) if not isinstance(nvrtc_options, str) else (nvrtc_options,),
+        backend_name, backend_device,  # a CuPy RawKernel itself compiles for each CUDA device it runs on
     )
 
     static_lines = list(fragments["static_lines"])
@@ -2150,27 +2314,122 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                             f"({scalar_type})(num_steps - warmup_steps);\n"
                             "            results[result_idx].x = avg.x * inv_t;\n"
                             "            results[result_idx].y = avg.y * inv_t;")
+        hermite = mean_interpolation == "cubic_hermite" and effective_output_mode in {"mean", "mean_state"}
+
+        def rate_line_for(derivative):
+            """Observable rate of change along the state derivative stored in ``derivative``."""
+            return (fragments["rate_line"].replace("Drive_arr[", "Drive[").replace("Static_arr[", "Static[")
+                    .replace("dydt[", f"{derivative}["))
+
+        def correction(derivative, weight, sign, state=True):
+            """Add sign * (1/2 y [if state] + weight * f [if derivative]) to the mean."""
+            if effective_output_mode == "mean":
+                lines, terms = "", []
+                if state:
+                    lines += "float2 end_obs; " + final_line_kernel.replace("avg.", "end_obs.") + " "
+                    terms.append(("0.5f", "end_obs"))
+                if derivative:
+                    lines += ("float2 end_rate; "
+                              + rate_line_for(derivative).replace("avg.", "end_rate.") + " ")
+                    terms.append((weight, "end_rate"))
+                for part in ("x", "y"):
+                    value = " + ".join(f"{w} * {name}.{part}" for w, name in terms)
+                    lines += f"avg.{part} = fmaf({sign}, {value}, avg.{part}); "
+            else:
+                terms = ((["0.5f * rho[i]"] if state else [])
+                         + ([f"{weight} * {derivative}[i]"] if derivative else []))
+                lines = (f"for (int i=0; i<N; ++i) state_avg[i] = "
+                         f"fmaf({sign}, {' + '.join(terms)}, state_avg[i]); ")
+            return "{ " + lines + "}"
+
+        mean_start_out = ""
+        hooks = {"STEP_END_HOOK": "", "STAGE0_HOOK": ""}
+        if hermite and solver_spec.name != "tsit5a":
+            # Cubic Hermite rule with a uniform step: the interior terms telescope, leaving the
+            # right-endpoint sum plus end corrections (1/2 y + dt/12 f) at the window start and minus
+            # the same at the final time. f comes from derivatives the solver already calculates, so
+            # no RHS call is added to the kernel (extra code near the register limit can raise spill):
+            # #STEP_END_HOOK:array# follows the solver's f(y) at the end of a step (also evaluated after
+            # the last step here); #STAGE0_HOOK:array# follows the first-stage f(y) of LSERK4/LSERK4F,
+            # whose final-time slope is then taken at the start of the last step (third order).
+
+            if "#STAGE0_HOOK:" in kernel_code:
+                derivative = re.search(r"#STAGE0_HOOK:(\w+)#", kernel_code).group(1)
+                weight = "1.0f / 12.0f" if derivative == "residual" else "dt / 12.0f"  # lserk4f: dt * f
+                hooks["STAGE0_HOOK"] = (
+                    f"if (step == warmup_steps) {correction(derivative, weight, '1.0f')}\n"
+                    "                if (step == num_steps - 1) "
+                    f"{correction(derivative, weight, '-1.0f', state=False)}")
+                mean_line_out += f"\n                if (step == num_steps - 1) {correction('', '', '-1.0f')}"
+            else:
+                kernel_code = kernel_code.replace("if (step + 1 < num_steps)",
+                                                  "if (true)  // f also after the last step")
+                if warmup_steps_host == 0:
+                    condition, sign = "step == num_steps - 1", "-1.0f"
+                    mean_start_out = correction(solver_spec.initial_derivative, "dt / 12.0f", "1.0f")
+                else:
+                    condition = "step == warmup_steps - 1 || step == num_steps - 1"
+                    sign = "(step == num_steps - 1 ? -1.0f : 1.0f)"
+                # @ARRAY@: the array named by the hook (it differs between the AB5 history slots).
+                hooks["STEP_END_HOOK"] = f"if ({condition}) " + correction("@ARRAY@", "dt / 12.0f", sign)
+        elif (mean_interpolation == "linear" and solver_spec.name != "tsit5a"
+              and effective_output_mode in {"mean", "mean_state"}):
+            # Trapezoidal rule with a uniform step: the right-endpoint sum plus 1/2 y at the window start
+            # and minus 1/2 y at the final time; no derivatives needed.
+            if warmup_steps_host == 0:
+                mean_start_out = correction("", "", "1.0f")
+                mean_line_out += f"\n                if (step == num_steps - 1) {correction('', '', '-1.0f')}"
+            else:
+                mean_line_out += ("\n                if (step == warmup_steps - 1 || step == num_steps - 1) "
+                                  + correction("", "", "(step == num_steps - 1 ? -1.0f : 1.0f)"))
+        for marker, code in hooks.items():
+            kernel_code = re.sub(rf"#{marker}:(\w+)#", lambda match: code.replace("@ARRAY@", match.group(1)),
+                                 kernel_code)
+        kernel_code = kernel_code.replace("#MEAN_START#", mean_start_out)
         adaptive_mean_init = adaptive_mean_line = ""
         if solver_spec.name == "tsit5a" and effective_output_mode in {"mean", "mean_state"}:
-            # Average inside the adaptive loop: each accepted step weighted by its length and
-            # normalized to the averaging time, so no division by the step count afterwards.
+            # Average inside the adaptive loop over each accepted step, normalized to the averaging
+            # time (no division by the step count afterwards): the cubic Hermite rule
+            # h/2 (y0 + y1) + h^2/12 (f0 - f1) with f1 = k_tmp (FSAL stage) and f0 = k_accum2 (kept k1),
+            # the trapezoidal rule ("linear") or the right-endpoint rectangle rule ("piecewise_constant").
             if effective_output_mode == "mean":
-                # obs_prev: observable at the step start (end of the previous accepted step).
+                # obs_prev, rate_prev: observable and its rate of change at the step start.
                 adaptive_mean_init = "float2 obs_prev; " + final_line_kernel.replace("avg.", "obs_prev.")
-                weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, avg.x);"
-                            " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, avg.y);")
+                if hermite:
+                    adaptive_mean_init += (" float2 rate_prev; "
+                                           + rate_line_for("k_tmp").replace("avg.", "rate_prev."))
+                    weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, "
+                                "fmaf(hermite_weight, rate_prev.x - rate.x, avg.x));"
+                                " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, "
+                                "fmaf(hermite_weight, rate_prev.y - rate.y, avg.y));")
+                elif mean_interpolation == "linear":
+                    weighted = ("avg.x = fmaf(avg_weight, obs.x + obs_prev.x, avg.x);"
+                                " avg.y = fmaf(avg_weight, obs.y + obs_prev.y, avg.y);")
+                else:
+                    weighted = ("avg.x = fmaf(2.0f * avg_weight, obs.x, avg.x);"
+                                " avg.y = fmaf(2.0f * avg_weight, obs.y, avg.y);")
                 results_line = ("results[result_idx].x = adaptive_failed ? __int_as_float(0x7fc00000) : avg.x;\n"
                                 "            results[result_idx].y = adaptive_failed"
                                 " ? __int_as_float(0x7fc00000) : avg.y;")
             else:
-                weighted = ("for (int i=0; i<N; ++i) "
-                            "state_avg[i] = fmaf(avg_weight, rho[i] + y_prev[i], state_avg[i]);")
+                if mean_interpolation == "piecewise_constant":
+                    weighted = "for (int i=0; i<N; ++i) state_avg[i] = fmaf(2.0f * avg_weight, rho[i], state_avg[i]);"
+                else:
+                    slope_term = ("fmaf(hermite_weight, k_accum2[i] - k_tmp[i], state_avg[i])" if hermite
+                                  else "state_avg[i]")
+                    weighted = ("for (int i=0; i<N; ++i) state_avg[i] = "
+                                f"fmaf(avg_weight, rho[i] + y_prev[i], {slope_term});")
                 results_line = ("for (int i=0; i<N; ++i) results[(size_t)result_idx * N + i] = "
                                 "adaptive_failed ? __int_as_float(0x7fc00000) : state_avg[i];")
-            adaptive_mean_line = f"if (step >= warmup_steps) {{ {weighted} }}"
+            adaptive_mean_line = f"if (in_window) {{ {weighted} }}"
             if effective_output_mode == "mean":
+                rate_update = ""
+                if hermite:
+                    rate_update = " rate_prev = rate;"
+                    adaptive_mean_line = ("float2 rate; " + rate_line_for("k_tmp").replace("avg.", "rate.")
+                                          + " " + adaptive_mean_line)
                 adaptive_mean_line = ("float2 obs; " + final_line_kernel.replace("avg.", "obs.")
-                                      + f" {adaptive_mean_line} obs_prev = obs;")
+                                      + f" {adaptive_mean_line} obs_prev = obs;{rate_update}")
             mean_line_out = ""
         kernel_code = kernel_code.replace("#ADAPTIVE_MEAN_INIT#", adaptive_mean_init)
         kernel_code = kernel_code.replace("#ADAPTIVE_MEAN_LINE#", adaptive_mean_line)
@@ -2232,13 +2491,17 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             kernel_code = re.sub(r"\bfloat\b", "double", kernel_code)
         saved_kernel_path = _save_generated_kernel_file(Actual_Kernel_Save, kernel_code)
         # Compile kernel
-        if isinstance(nvrtc_options, str):
-            nvrtc_options = (nvrtc_options, )
-        time_evolution_kernel = cp.RawKernel(kernel_code, "time_evolution_kernel",
-                                             options=tuple(nvrtc_options))
-        # Compile now (CuPy otherwise compiles on the first launch), so gpu_kernel_s is the
-        # calculation only, also on the first call.
-        time_evolution_kernel.compile()
+        if backend_name == "opencl":
+            from .opencl_backend import OpenCLKernel
+            time_evolution_kernel = OpenCLKernel(kernel_code, backend_device)
+        else:
+            if isinstance(nvrtc_options, str):
+                nvrtc_options = (nvrtc_options, )
+            time_evolution_kernel = cp.RawKernel(kernel_code, "time_evolution_kernel",
+                                                 options=tuple(nvrtc_options))
+            # Compile now (CuPy otherwise compiles on the first launch), so gpu_kernel_s is the
+            # calculation only, also on the first call.
+            time_evolution_kernel.compile()
         cached = {"kernel": time_evolution_kernel,
                   "uses_const_arr_arg": has_const_arg_marker,
                   "uses_rho0_arr_arg": uses_rho0_values,
@@ -2265,37 +2528,53 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     stage_times["kernel_build_s"] = time.time() - kernel_build_start
     rhs_stage_time = (time.time() - rhs_stage_start) if collect_timings else 0.0
 
-    # 3) Upload sweep axes and launch kernel.
-    def to_device(x):
-        """Convert a host array to a CuPy array with the selected scalar dtype."""
-        return x.astype(scalar_dtype, copy=False) if isinstance(x, cp.ndarray) else cp.asarray(x, dtype=scalar_dtype)
+    # 3) Upload sweep axes and launch kernel. OpenCL launches from NumPy arrays, or with return_device
+    # from pyopencl arrays that stay on the device (like CuPy arrays with CUDA).
+    opencl = backend_name == "opencl"
+    xp = np if opencl else cp
+    if opencl:
+        import pyopencl.array as cl_array
 
-    ParX_list = to_device(next(iter(var_arrays.values())))
-    ParY_list = (to_device(list(var_arrays.values())[1]) if len(var_arrays) > 1 else
-                 cp.zeros(1, dtype=scalar_dtype))
+    def to_backend(x, keep_device=False):
+        """Convert an array to a NumPy (OpenCL) or CuPy (CUDA) array with the selected scalar dtype;
+        with keep_device, an OpenCL device array stays on the device."""
+        if opencl and cp is not None and isinstance(x, cp.ndarray):
+            x = cp.asnumpy(x)
+        if opencl and isinstance(x, cl_array.Array):
+            if keep_device:
+                return x.astype(scalar_dtype) if x.dtype != scalar_dtype else x
+            x = x.get()
+        return xp.asarray(x, dtype=scalar_dtype)
+
+    def zeros(shape, dtype):
+        if opencl and return_device:
+            return cl_array.zeros(time_evolution_kernel.queue, shape, dtype)
+        return xp.zeros(shape, dtype=dtype)
+
+    ParX_list = to_backend(next(iter(var_arrays.values())))
+    ParY_list = (to_backend(list(var_arrays.values())[1]) if len(var_arrays) > 1 else
+                 xp.zeros(1, dtype=scalar_dtype))
     num_X, num_Y = int(len(ParX_list)), int(len(ParY_list))
     rho0_arr = None
     if uses_rho0_values:
-        rho0_np = cp.asarray(rho0_values, dtype=scalar_dtype)
+        rho0_np = to_backend(rho0_values, keep_device=True)
         nred = state_size
         if rho0_np.shape == (num_X, nred) and num_Y == 1:
             rho0_np = rho0_np.reshape(num_X, 1, nred)
         if rho0_np.shape != (num_X, num_Y, nred):
             raise ValueError(f"rho0_values must have shape ({num_X}, {num_Y}, {nred}) "
                              f"or ({num_X}, {nred}) when num_Y=1; got {rho0_np.shape}.")
-        rho0_arr = cp.asarray(rho0_np.reshape(num_X * num_Y, nred), dtype=scalar_dtype)
+        rho0_arr = rho0_np.reshape(num_X * num_Y, nred)
+        if not (opencl and isinstance(rho0_arr, cl_array.Array)):
+            rho0_arr = xp.ascontiguousarray(rho0_arr)
     # Allocate output
     if effective_output_mode in {"final_rho", "mean_state"}:
-        results = cp.zeros((num_X, num_Y, state_size), dtype=scalar_dtype)
+        results = zeros((num_X, num_Y, state_size), scalar_dtype)
     else:
-        results = cp.zeros((num_X, num_Y), dtype=complex_dtype)
+        results = zeros((num_X, num_Y), complex_dtype)
     trace_shape = (num_X, num_Y, num_time_trace_host) + ((state_size,) if _state_trace else ())
-    time_trace_results = (cp.zeros(trace_shape, dtype=scalar_dtype if _state_trace else complex_dtype)
+    time_trace_results = (zeros(trace_shape, scalar_dtype if _state_trace else complex_dtype)
                           if return_time_trace else None)
-
-    # Grid/block
-    block_dim = (16, 8)
-    grid_dim = (int(np.ceil(num_Y / block_dim[0])), int(np.ceil(num_X / block_dim[1])))
 
     Cudt = scalar_dtype(uniform_dt_host)
     num_steps = num_steps_host
@@ -2309,52 +2588,78 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         else:
             runtime_const_vals_eff = []
     if runtime_const_vals_eff:
-        const_arr = cp.asarray(runtime_const_vals_eff, dtype=scalar_dtype)
+        const_arr = xp.asarray(runtime_const_vals_eff, dtype=scalar_dtype)
     else:
         # If kernel expects Const_arr, use a tiny dummy buffer when runtime constants are unused.
-        const_arr = cp.zeros(1, dtype=scalar_dtype)
-    gpu_kernel_time = 0.0
-    if collect_timings:
-        ev_start = cp.cuda.Event()
-        ev_end = cp.cuda.Event()
-        ev_start.record()
-
-    kernel_args = [Cudt, num_X, num_Y, num_steps, warmup_steps, ParX_list, ParY_list]
-    if cached.get("has_time_input", False):
-        kernel_args.insert(1, scalar_dtype(t_in))
-    elif t_in != 0.0:
+        const_arr = xp.zeros(1, dtype=scalar_dtype)
+    if not cached.get("has_time_input", False) and t_in != 0.0:
         raise ValueError("Nonzero t_in requires the current CUDA kernel template.")
-    if cached.get("uses_const_arr_arg", False):
-        kernel_args.append(const_arr)
-    if cached.get("uses_rho0_arr_arg", False):
-        kernel_args.append(rho0_arr)
-    kernel_args.extend(scalar_dtype(value) for value in solver_spec.parameters)
     adaptive_steps = None
     if "adaptive_steps[" in solver_spec.source:  # tsit5a count_steps: (accepted, rejected)
-        adaptive_steps = cp.zeros((int(num_X), int(num_Y), 2), dtype=cp.int32)
-        kernel_args.append(adaptive_steps)
-    kernel_args.append(results)
-    if cached.get("uses_time_trace", False):
-        kernel_args.extend([time_trace_results, np.int32(time_trace_stride_host),
-                            np.int32(time_trace_offset_host), np.int32(num_time_trace_host)])
-    time_evolution_kernel(grid_dim, block_dim, tuple(kernel_args))
+        adaptive_steps = xp.zeros((int(num_X), int(num_Y), 2), dtype=np.int32)
+    gpu_kernel_time = 0.0
 
-    if collect_timings:
-        ev_end.record()
-        ev_end.synchronize()
-        gpu_kernel_time = cp.cuda.get_elapsed_time(ev_start, ev_end) / 1000.0
+    if opencl:
+        # Arguments by name; the launcher splits the ParX rows if the buffers exceed the device memory.
+        scalars = {"dt": Cudt, "t_in": scalar_dtype(t_in), "num_steps": np.int32(num_steps),
+                   "warmup_steps": warmup_steps, "time_trace_stride": np.int32(time_trace_stride_host),
+                   "time_trace_offset": np.int32(time_trace_offset_host),
+                   "num_time_trace": np.int32(num_time_trace_host),
+                   **{f"solver_param{i}": scalar_dtype(v) for i, v in enumerate(solver_spec.parameters)}}
+        row_inputs = {"ParX_list": ParX_list}
+        if rho0_arr is not None:
+            row_inputs["Rho0_arr"] = rho0_arr.reshape(num_X, -1)
+        row_outputs = {"results": results}
+        if time_trace_results is not None:
+            row_outputs["time_trace_results"] = time_trace_results
+        if adaptive_steps is not None:
+            row_outputs["adaptive_steps"] = adaptive_steps
+        gpu_kernel_time = time_evolution_kernel.launch(
+            num_X, num_Y, scalars, {"ParY_list": ParY_list, "Const_arr": const_arr}, row_inputs, row_outputs)
+    else:
+        if collect_timings:
+            ev_start = cp.cuda.Event()
+            ev_end = cp.cuda.Event()
+            ev_start.record()
+        kernel_args = [Cudt, num_X, num_Y, num_steps, warmup_steps, ParX_list, ParY_list]
+        if cached.get("has_time_input", False):
+            kernel_args.insert(1, scalar_dtype(t_in))
+        if cached.get("uses_const_arr_arg", False):
+            kernel_args.append(const_arr)
+        if cached.get("uses_rho0_arr_arg", False):
+            kernel_args.append(rho0_arr)
+        kernel_args.extend(scalar_dtype(value) for value in solver_spec.parameters)
+        if adaptive_steps is not None:
+            kernel_args.append(adaptive_steps)
+        kernel_args.append(results)
+        if cached.get("uses_time_trace", False):
+            kernel_args.extend([time_trace_results, np.int32(time_trace_stride_host),
+                                np.int32(time_trace_offset_host), np.int32(num_time_trace_host)])
+        block_dim = (16, 8)
+        grid_dim = (int(np.ceil(num_Y / block_dim[0])), int(np.ceil(num_X / block_dim[1])))
+        time_evolution_kernel(grid_dim, block_dim, tuple(kernel_args))
+        if collect_timings:
+            ev_end.record()
+            ev_end.synchronize()
+            gpu_kernel_time = cp.cuda.get_elapsed_time(ev_start, ev_end) / 1000.0
 
-    results_np = results if return_device else cp.asnumpy(results)
-    time_trace_np = ((time_trace_results if return_device else cp.asnumpy(time_trace_results))
-                     if return_time_trace else None)
-    output_xp = cp if return_device else np
-    if not bool(output_xp.all(output_xp.isfinite(results_np))):
+    to_host = (lambda a: a) if (return_device or opencl) else cp.asnumpy
+    results_np = to_host(results)
+    time_trace_np = to_host(time_trace_results) if return_time_trace else None
+    output_xp = cp if return_device and not opencl else np
+
+    def all_finite(array):
+        if opencl and return_device:
+            return time_evolution_kernel.count_non_finite(array) == 0
+        return bool(output_xp.all(output_xp.isfinite(array)))
+
+    if not all_finite(results_np):
         if not ignore_non_finite_output:
             if beep_on_error:
                 _play_notification_beep("error")
             raise RuntimeError("Non-finite values detected in mesolve_2D output. Try reducing dt "
                                "(increase time samples) or check model parameters/RHS.")
-    if return_time_trace and not bool(output_xp.all(output_xp.isfinite(time_trace_np))):
+    if return_time_trace and not all_finite(time_trace_np):
         if not ignore_non_finite_output:
             if beep_on_error:
                 _play_notification_beep("error")
@@ -2372,9 +2677,9 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                        "kernel_build_s": stage_times["kernel_build_s"],
                        "cached_rhs": rhs_cache_status, "cached_kernel": kernel_cache_status,
                        "solver": solver_spec.name, "solver_frequency": solver_frequency,
-                       "unroll": unroll}
+                       "unroll": unroll, "backend": backend_name, "device": device_label}
         if adaptive_steps is not None:
-            counts = cp.asnumpy(adaptive_steps)
+            counts = adaptive_steps if opencl else cp.asnumpy(adaptive_steps)
             timing_info["adaptive_steps"] = {"accepted": counts[..., 0], "rejected": counts[..., 1]}
     if timings:
         _print_timings("mesolve_2D" if _ode_size is None else "odesolve_2D", timing_info, timings)

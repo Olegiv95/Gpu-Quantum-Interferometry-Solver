@@ -10,7 +10,68 @@ semantic version numbers.
 
 ### Planned
 
-- Collect validation and benchmark results from additional NVIDIA GPUs.
+- Collect validation and benchmark results from additional NVIDIA GPUs and from Intel GPUs.
+
+## [0.4.0] - 2026-11-29
+
+### Added
+
+- OpenCL backend: `mesolve_2D` and `odesolve_2D` run on any OpenCL device (GPUs and CPUs) with the same
+  generated kernel, translated from CUDA to OpenCL C. `backend="auto"` (default) uses CUDA
+  when available and otherwise OpenCL; `device` selects the device (default: the fastest). Sweeps larger than
+  the device memory are split into several launches automatically. Install with `pip install gqis[opencl]`;
+  see [backend](GQIS_API.md#backend-cuda-or-opencl).
+- OpenCL tested on an NVIDIA GeForce RTX 5070 Ti (almost the same results and calculation time as CUDA; see
+  [CUDA and OpenCL](BENCHMARKS.md#cuda-and-opencl)), an AMD Radeon iGPU (gfx1036) and an AMD Ryzen 9 9900X CPU
+  (Intel OpenCL runtime).
+- With OpenCL, `return_device=True` returns `pyopencl` device arrays, which later calls accept as initial states.
+- `select_backend` tells which backend and device a solve call uses; `list_devices` prints the CUDA and OpenCL
+  devices with their indices. `device="GPU"` or `"CPU"` selects the fastest device of that type.
+- `gqis-check` lists the OpenCL devices and marks the default one; `gqis-check --installation-test --backend opencl`
+  tests OpenCL also where CUDA is available.
+- All examples have `backend` (default `"auto"`) and `device` settings, all benchmarks a `gqis_backend` setting.
+  In benchmarks a solver suffix such as `gqis_rk4@opencl:GPU` runs one solver on another backend or device, so
+  one run can compare them. The CSV metadata and console output give the backend and device of each GQIS solver.
+- Benchmark 03 accepts the adaptive `gqis_tsit5a`.
+- After a successful `calibrate_timesteps` run, GQIS prints the chosen step count, `dt` and, with
+  `solver_frequency`, the steps per period; `gqis.report_calibration = False` switches this off.
+- Example 06 draws its phase-space image with OpenCL kernels when OpenCL is used.
+
+### Changed
+
+- CuPy is optional: without it GQIS uses OpenCL.
+- The first solve call prints the backend and device it uses, e.g.
+  `GQIS backend: CUDA on NVIDIA GeForce RTX 3080 (selected automatically).`; `gqis.report_backend = False`
+  switches this off.
+- `mean` outputs are time integrals of the cubic Hermite interpolation between steps (fourth order in the step
+  size) for all solvers, instead of the average over the step endpoints (first order; fixed step size) or the
+  trapezoidal rule (`tsit5a`), at almost no extra cost. Smooth solutions and tight error limits need far fewer
+  steps, and `calibrate_timesteps` uses the higher order for the mean. `mean_interpolation="linear"` and
+  `"piecewise_constant"` reproduce earlier results; see
+  [time average](GQIS_API.md#time-average-mean_interpolation).
+- `tsit5a`: without a time trace, the steps no longer stop at every `tlist` output time, only at the end of the
+  warmup and exactly at the final time, so the accuracy no longer depends on the `tlist` spacing, and
+  `max_substeps` is an average per `tlist` interval over the warmup and over the averaging time. With a time
+  trace, the steps still end at the `tlist` output times. A rejected step costs one RHS evaluation less. See
+  [adaptive step size](GQIS_API.md#adaptive-step-size-tsit5a).
+
+### Fixed
+
+- The test suite runs on NumPy 1.24-1.26 (it used `np.trapezoid`, available from NumPy 2.0).
+- Benchmark 01/02 `single`, `diff` and `all` modes with a Benchmark 03 calibration file use each solver's
+  calibrated steps per period. They applied its divider to their own coarser base grid, which made RK4 and
+  TSIT5 unstable in Benchmark 02.
+
+### Documentation
+
+- README: a complete, runnable interferogram example replaces the code fragment, the installation section is
+  shorter, and the example scripts in its table link to their files.
+- Sweep-size limits noted in `GQIS_API.md`.
+- The installation guide has a common part and one section for each backend (CUDA or OpenCL; at least one is
+  required).
+- [CUDA and OpenCL](BENCHMARKS.md#cuda-and-opencl) in `BENCHMARKS.md` compares the time and the RMS and maximum
+  differences of the two backends, their repeatability and their accuracy against a reference, and lists OpenCL
+  times on a CPU and an integrated GPU.
 
 ## [0.3.0] - 2026-11-27
 
@@ -120,7 +181,8 @@ semantic version numbers.
 - Installable `gqis` package, environment checker, automated tests, public
   documentation, and MIT license.
 
-[Unreleased]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/compare/v0.1.0...v0.1.1

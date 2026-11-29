@@ -12,7 +12,7 @@ from gqis.solver import (_resolve_kernel_template_file, build_independent_rho,
                          build_reduced_lindblad_rhs, mesolve_2D)
 
 
-def test_public_package_import_does_not_require_cupy():
+def test_public_package_loads_without_cupy():
     code = textwrap.dedent("""
         import builtins
 
@@ -27,12 +27,8 @@ def test_public_package_import_does_not_require_cupy():
         import gqis
 
         assert "gqis.solver" not in sys.modules
-        try:
-            gqis.mesolve_2D
-        except ImportError as exc:
-            assert "gqis[cuda12]" in str(exc)
-        else:
-            raise AssertionError("mesolve_2D loaded without CuPy")
+        gqis.mesolve_2D  # CuPy is optional: without it the OpenCL backend is used
+        assert sys.modules["gqis.solver"].cp is None
     """)
     proc = subprocess.run([sys.executable, "-c", "import sys\n" + code], capture_output=True,
                           text=True, check=False)

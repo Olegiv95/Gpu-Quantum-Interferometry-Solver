@@ -5,11 +5,10 @@ ODE. Rendering, video export and timing logs live in fast_gpu_render.py.
 """
 from pathlib import Path
 
-import cupy as cp
 import numpy as np
 import sympy as sp
 
-from gqis import odesolve_2D
+from gqis import odesolve_2D, select_backend
 try:  # Script launch or import as Examples.Example_06_symbolic_ode_sweep.
     from .fast_gpu_render import animate_phase_space
 except ImportError:
@@ -26,17 +25,24 @@ def main(settings):
                  amplitude: settings["attractor_amplitude"],
                  omega: settings["attractor_frequency"]}
 
+    # The state stays on the device between frames: CuPy arrays (CUDA) or pyopencl arrays (OpenCL).
+    backend, device, _ = select_backend(settings["backend"], settings["device"])
+    if backend == "cuda":
+        import cupy as xp
+    else:
+        xp = np
+
     # Independent initial conditions on a square grid; upload the state once.
     dtype = np.float64 if settings["fp64"] else np.float32
     side = int(settings["attractor_grid_size"])
     positions = np.linspace(*settings["attractor_position_range"], side, dtype=dtype)
     velocities = np.linspace(*settings["attractor_velocity_range"], side, dtype=dtype)
     X0, V0 = np.meshgrid(positions, velocities, indexing="xy")
-    initial_state = cp.asarray(np.stack((X0, V0), axis=-1))
+    initial_state = xp.asarray(np.stack((X0, V0), axis=-1))
     initial_color = X0.ravel().astype(np.float32)  # One-time colour labels.
     # Index axes preserve the 2D launch geometry; neither appears in this RHS.
     row, col = sp.symbols("trajectory_row trajectory_col", real=True)
-    axes = {row: cp.arange(side, dtype=dtype), col: cp.arange(side, dtype=dtype)}
+    axes = {row: xp.arange(side, dtype=dtype), col: xp.arange(side, dtype=dtype)}
     period = 2*np.pi / settings["attractor_frequency"]
     dt = period / settings["attractor_steps_per_period"]
     total_steps = max(1, int(round(settings["attractor_periods"] *
@@ -65,6 +71,7 @@ def main(settings):
             time_symbol=t, const_values=constants, solver=settings["solver"],
             solver_frequency=settings["attractor_frequency"], fp64=settings["fp64"],
             t_in=t_in, RHSreuse=True, return_device=True, return_timing_info=True,
+            backend=settings["backend"], device=settings["device"],
             timings=settings.get("gqis_frame_timings", False),
             calibrate_timesteps=settings.get("calibrate_timesteps"))  # None uses dt as given.
 
@@ -75,7 +82,8 @@ def main(settings):
 
     animate_phase_space(advance, initial_state, initial_color, render_settings,
                         drive_period=period, dt=dt, total_steps=total_steps,
-                        output_folder=Path(__file__).resolve().parent / "results")
+                        output_folder=Path(__file__).resolve().parent / "results",
+                        opencl_device=device if backend == "opencl" else None)
 
 
 if __name__ == "__main__":
@@ -111,6 +119,8 @@ if __name__ == "__main__":
         # Solvers: "rk4", "lserk4", "lserk4f", "dp5", "tsit5", "anas5", "ab5", "alshina6", "dop853", "tsit5a".
         "solver": "dop853",
         "fp64": False,                    # State/integration precision; raster always FP32.
+        "backend": "auto",               # "auto" (CUDA, else OpenCL), "cuda" or "opencl".
+        "device": None,                   # None: fastest; "GPU", "CPU", index or name part (list: gqis.list_devices()).
         "animate": True,                  # False shows initial cloud only, unless saving a video.
         "animation_max_fps": 165,         # Interactive FPS cap; 0 = uncapped. Does not change dt.
         "frame_log_to_ram": False,        # Collect every callback; save once after closing the window.

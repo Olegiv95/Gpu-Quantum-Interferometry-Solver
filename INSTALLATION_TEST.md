@@ -1,20 +1,29 @@
 # Installation and GPU test
 
-These instructions install the GPU Quantum Interferometry Solver (GQIS), verify its dependencies, and run a small CUDA
-calculation. A dedicated environment is not mandatory: install GQIS in an existing compatible environment unless
-dependency conflicts occur. Clean environments are useful for troubleshooting, release testing, and reproducible
-comparisons across different NVIDIA graphics processing units (GPUs).
+These instructions install the GPU Quantum Interferometry Solver (GQIS), verify its dependencies, and run a small
+test calculation. A dedicated environment is not mandatory: install GQIS in an existing compatible environment
+unless dependency conflicts occur. Clean environments are useful for troubleshooting, release testing, and
+reproducible comparisons across different graphics processing units (GPUs).
 
 ## Prerequisites
 
 - Windows 10 or 11, or a supported Linux distribution
-- an NVIDIA CUDA-capable GPU with a compatible NVIDIA driver
-- a matching CUDA Toolkit, or CUDA runtime libraries installed by pip through CuPy 14's `ctk` option
 - Python 3.10 or newer
+- **at least one of the two backends**, which are alternatives:
 
-See [CUDA Version Selection](#cuda-version-selection) for the tested configurations and commands.
+| Backend | Devices | Installation option | Section |
+| --- | --- | --- | --- |
+| CUDA | NVIDIA GPUs | `gqis[cuda12]` (or `cuda11`, `cuda13`) | [CUDA backend](#cuda-backend-nvidia-gpus) |
+| OpenCL | any OpenCL device (GPUs and CPUs) | `gqis[opencl]` | [OpenCL backend](#opencl-backend-any-gpu-or-cpu) |
 
-Confirm that the NVIDIA driver is visible:
+Both run the same generated kernel, with almost the same results and speed on the same GPU (see the
+[CUDA and OpenCL comparison](BENCHMARKS.md#cuda-and-opencl)). On an NVIDIA GPU, CUDA is the usual choice.
+Both backends can be installed in the same environment.
+
+## CUDA Backend (NVIDIA GPUs)
+
+Requires an NVIDIA CUDA-capable GPU with a compatible NVIDIA driver, and a matching CUDA Toolkit or CUDA runtime
+libraries installed by pip through CuPy 14's `ctk` option. Confirm that the NVIDIA driver is visible:
 
 ```text
 nvidia-smi
@@ -23,18 +32,80 @@ nvidia-smi
 The command should display the NVIDIA GPU model, driver version, and supported CUDA version. If the command is not
 found or cannot communicate with the driver, repair the NVIDIA driver installation before installing GQIS.
 
-## Install In An Existing Environment
-
-Install GQIS in the currently active Python or Conda environment and run the
-installation test:
+Install GQIS in the currently active Python or Conda environment:
 
 ```text
 python -m pip install "gqis[cuda12]"
+```
+
+### CUDA Version Selection
+
+The command above uses the tested CUDA 12 configuration. Replace `cuda12` with `cuda11` or `cuda13`
+when using a different CUDA major version.
+
+The `cuda12` installation option installs the matching CuPy package. By
+default, this installation expects the corresponding CUDA Toolkit libraries
+to be available on the system.
+
+Alternatively, CuPy 14 can download and install the required NVIDIA CUDA
+runtime libraries through pip when its `ctk` option is used. This avoids a
+system-wide CUDA Toolkit, but a compatible NVIDIA driver is still required:
+
+```text
+python -m pip install "cupy-cuda12x[ctk]"
+python -m pip install "gqis[cuda12]"
+```
+
+Both configurations have passed the GQIS installation test on Windows: the
+local CUDA Toolkit configuration with the reference NVIDIA GeForce RTX 3080
+desktop GPU and the pip-based CUDA configuration on an NVIDIA GeForce
+RTX 4060 Laptop GPU. The clean `ctk`
+test environment occupied approximately 2.5 GB because it included the CUDA
+runtime libraries.
+
+Install only one CuPy distribution (`cupy`, `cupy-cuda11x`, `cupy-cuda12x`, or `cupy-cuda13x`)
+in an environment because these packages provide the same Python module. CUDA 11 and CUDA 13
+installation options have not been tested on the reference desktop system.
+
+## OpenCL Backend (Any GPU Or CPU)
+
+Requires an OpenCL driver for the device: GPU drivers from NVIDIA, AMD and Intel include one; a CPU needs a CPU
+OpenCL runtime (for example Intel's, which also runs on AMD CPUs). Install GQIS in the currently active Python or
+Conda environment:
+
+```text
+python -m pip install "gqis[opencl]"
+```
+
+In a Conda environment, the tested Intel CPU runtime installs with:
+
+```text
+conda install -c conda-forge pyopencl intel-opencl-rt
+```
+
+On Windows the runtime is not registered system-wide; point the loader to it in the terminal before starting
+Python (tested in PowerShell; the Command Prompt form is the second line):
+
+```text
+$env:OCL_ICD_FILENAMES = "$env:CONDA_PREFIX\Library\bin\intel-ocl-cpu\intelocl64.dll"
+set OCL_ICD_FILENAMES=%CONDA_PREFIX%\Library\bin\intel-ocl-cpu\intelocl64.dll
+```
+
+`gqis-check` lists the OpenCL devices that the Python environment can see and marks the default (fastest) one;
+in Python, `gqis.list_devices()` prints the same list.
+The installation test has passed with OpenCL on an NVIDIA GeForce RTX 5070 Ti, an AMD Radeon iGPU (gfx1036)
+and an AMD Ryzen 9 9900X CPU with the Intel OpenCL runtime.
+
+## Test The Installation
+
+Run the installation test with either backend:
+
+```text
 gqis-check --installation-test
 ```
 
-This installs the release from the Python Package Index (PyPI). To install from GitHub or from a local clone
-instead, see [Source And Development Installation](#source-and-development-installation).
+The commands above install the release from the Python Package Index (PyPI). To install from GitHub or from a
+local clone instead, see [Source And Development Installation](#source-and-development-installation).
 
 The test checks each stage against an exact answer. A successful test ends with output similar to:
 
@@ -50,51 +121,32 @@ Installation test: PASS (6/6 stages)
 Environment check: PASS
 ```
 
+Stage 2, "CUDA code generation", applies to both backends: for OpenCL, GQIS translates the generated CUDA C when
+the kernel is compiled.
+
+With the default `backend="auto"`, GQIS uses CUDA when CuPy finds an NVIDIA GPU, and otherwise the fastest
+OpenCL device; the first solve call prints the backend and device it chose. With neither backend available, it
+stops with "No suitable backend found". `gqis-check --installation-test --backend opencl` tests the OpenCL backend
+even when CUDA is available. To choose a backend or device in a solve call, pass `backend` and `device`; see
+[backend](GQIS_API.md#backend-cuda-or-opencl).
+
 No separate environment is needed when this test passes. If installation or
 dependency checks fail, use one of the optional procedures with a clean environment
 below to distinguish a GQIS issue from a conflict in the existing environment.
 
-## CUDA Version Selection
-
-The commands above use the tested CUDA 12 configuration. Replace `cuda12` with `cuda11` or `cuda13`
-when using a different CUDA major version.
-
-The `cuda12` installation option installs the matching CuPy package. By
-default, this installation expects the corresponding CUDA Toolkit libraries
-to be available on the system.
-
-Alternatively, CuPy 14 can download and install the required NVIDIA CUDA
-runtime libraries through pip when its `ctk` option is used. This avoids a
-system-wide CUDA Toolkit, but a compatible NVIDIA driver is still required:
-
-```text
-python -m pip install "cupy-cuda12x[ctk]"
-python -m pip install "gqis[cuda12]"
-gqis-check --installation-test
-```
-
-Both configurations have passed the GQIS installation test on Windows: the
-local CUDA Toolkit configuration with the reference NVIDIA GeForce RTX 3080
-desktop GPU and the pip-based CUDA configuration on an NVIDIA GeForce
-RTX 4060 Laptop GPU. The clean `ctk`
-test environment occupied approximately 2.5 GB because it included the CUDA
-runtime libraries.
-
-Install only one CuPy distribution (`cupy`, `cupy-cuda11x`, `cupy-cuda12x`, or `cupy-cuda13x`)
-in an environment because these packages provide the same Python module. CUDA 11 and CUDA 13
-installation options have not been tested on the reference desktop system.
-
 ## Summary
 
-For a compatible CUDA 12 environment, install `gqis[cuda12]` and run
+Install at least one backend: `gqis[cuda12]` for an NVIDIA GPU, or `gqis[opencl]` for any OpenCL device. Then run
 `gqis-check --installation-test`. The test checks each stage of the solver, from the symbolic equations to the
-GPU solution, against exact answers for small problems. It does not establish convergence for your scientific
+solution on the device, against exact answers for small problems. It does not establish convergence for your scientific
 model; for that, use [automatic time-step calibration](GQIS_API.md#automatic-time-step-calibration), or refine
 the time grid and compare with a reference.
 
 The remaining sections cover optional clean environments, extra dependencies,
 [source development](#source-and-development-installation),
-[automated tests and package builds](#automated-tests-and-package-build), and updates.
+[automated tests and package builds](#automated-tests-and-package-build), and updates. Their commands use the
+CUDA 12 option; for the OpenCL backend, replace `cuda12` with `opencl` (instead of `all-cuda12`, use
+`opencl,examples,benchmarks,test,dev`).
 
 ## Optional: Clean Conda Environment
 
@@ -169,7 +221,8 @@ Install QuTiP and SciPy for the benchmark comparison solvers with:
 python -m pip install "gqis[cuda12,examples,benchmarks]"
 ```
 
-The `cuda12` option is described in [CUDA Version Selection](#cuda-version-selection). Julia is used by the
+The `cuda12` option is described in [CUDA Version Selection](#cuda-version-selection), and `opencl` in
+[OpenCL backend](#opencl-backend-any-gpu-or-cpu). Julia is used by the
 optional Julia benchmark solver, while FFmpeg is used to save animations as
 `.mp4` files. These external programs are not installed by pip; install and
 verify them manually if you need those features. Installation and verification
@@ -181,7 +234,7 @@ section](#optional-external-programs) below.
 To install an exact tagged source revision from GitHub (this requires Git), use:
 
 ```text
-python -m pip install "gqis[cuda12,examples] @ git+https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver.git@v0.3.0"
+python -m pip install "gqis[cuda12,examples] @ git+https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver.git@v0.4.0"
 ```
 
 From a local clone, install normally or in editable development mode:
@@ -201,7 +254,8 @@ for testing the built package as an end user would receive it.
 compatible versions so pip does not reject an older version unnecessarily.
 `requirements.txt` is a CUDA 12-oriented environment recipe.
 
-The versions below record the configuration tested for GQIS 0.3.0; they are not an exclusive list of compatible versions.
+The versions below record the configuration tested for GQIS 0.3.0, plus pyopencl tested for 0.4.0; they are not an
+exclusive list of compatible versions.
 Other compatible versions can be used within the declared dependency ranges.
 
 | Dependency | Declared requirement | Tested version |
@@ -210,6 +264,7 @@ Other compatible versions can be used within the declared dependency ranges.
 | NumPy | `>=1.24` | 2.4.6 |
 | SymPy | `>=1.11` | 1.14.0 |
 | CuPy/CUDA | CUDA installation option | 14.2.0 with Toolkit and with `ctk`; CUDA runtime 12.9 |
+| pyopencl | `opencl` installation option | 2026.1.5 |
 | Matplotlib | `>=3.7` (examples) | 3.11.1 |
 | SciPy | `>=1.10` (benchmarks) | 1.17.1 |
 | QuTiP | `>=5.0` (benchmarks) | 5.3.1 |
@@ -228,10 +283,11 @@ and generally do not assert known numerical answers.
 Run the tests that do not require a GPU with:
 
 ```text
-pytest -m "not gpu"
+pytest -m "not gpu and not opencl"
 ```
 
-Run the complete test suite, including the CUDA numerical test, with:
+Run the complete test suite, including the CUDA and OpenCL numerical tests (each skipped without its
+backend), with:
 
 ```text
 pytest
@@ -274,15 +330,16 @@ naming the benchmarks that need it; it does not fail the check. The first Julia 
 ## Record Hardware Information
 
 The environment checker reports Python and dependency versions, the operating system, central processing unit (CPU),
-GPU model, CUDA versions, and total GPU memory. Save its complete
+GPU model, CUDA versions, total GPU memory, and the OpenCL devices. Save its complete
 output with benchmark results:
 
 ```text
 gqis-check
 ```
 
-The benchmark scripts also write the GPU model and `gpu_vram_gb` into their comma-separated values (CSV) metadata and
-show the CPU, GPU, and video random-access memory (VRAM) in generated figures.
+The benchmark scripts also write the device, the backend (CUDA or OpenCL) and `gpu_vram_gb` into their
+comma-separated values (CSV) metadata and show the CPU, the device with its backend, and the video random-access
+memory (VRAM) in generated figures.
 
 ## Updating GQIS
 
