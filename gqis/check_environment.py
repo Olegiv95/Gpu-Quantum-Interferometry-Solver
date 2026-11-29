@@ -363,10 +363,15 @@ def run_installation_test(backend: str = "auto") -> bool:
         return error < 1e-5, f"harmonic oscillator x = cos(w t), error {error:.1e}"
 
     def calibration():
+        import gqis
         tlist = np.linspace(0.0, np.pi, 5, dtype=np.float32)  # deliberately too coarse
-        result, info = mesolve_2D(*rabi, tlist, var_arrays={A: np.array([1.0], np.float32), **one_point},
-                                  output_mode="final", calibrate_timesteps=True,
-                                  return_timing_info=True, backend=backend)
+        report, gqis.report_calibration = gqis.report_calibration, False  # keep the stage table uninterrupted
+        try:
+            result, info = mesolve_2D(*rabi, tlist, var_arrays={A: np.array([1.0], np.float32), **one_point},
+                                      output_mode="final", calibrate_timesteps=True,
+                                      return_timing_info=True, backend=backend)
+        finally:
+            gqis.report_calibration = report
         steps = info["timestep_calibration"]["steps"]
         error = abs(float(np.real(result[0, 0])) - 1.0)
         return steps > 4 and error < 1e-2, f"4 -> {steps} steps, error {error:.1e}"
