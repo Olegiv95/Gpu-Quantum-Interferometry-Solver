@@ -28,7 +28,9 @@ import sympy as sp
 from Benchmark_full_tools import (accuracy_divider_for_solver,
                                   benchmark_output_path, benchmark_sides,
                                   collect_equipment_info, extrapolate_loglog,
+                                  base_solver, calibrated_steps_for_solver, check_solver_names, gqis_backend,
                                   parse_solver_list,
+                                  set_gqis_backend,
                                   load_accuracy_dividers, print_equipment_info,
                                   run_calibrated_csv_update, save_benchmark_csv,
                                   should_extrapolate_next,
@@ -155,11 +157,13 @@ def config_for_solver(solver: str, cfg: BenchConfig, args: argparse.Namespace) -
     if getattr(args, "calibration", None) is not None:
         from Benchmark_accuracy_calibration import calibrated_config
         return calibrated_config(solver, cfg, args.calibration)
-    divider = configured_divider_for_solver(solver, args)
-    if divider <= 1:
-        return cfg
-
-    cpu_spp = max(1, int(round(cfg.solver_steps_per_period / divider)))
+    # A loaded Benchmark 03 calibration gives the solver's steps per period directly.
+    cpu_spp = calibrated_steps_for_solver(getattr(args, "accuracy_dividers", None), solver)
+    if cpu_spp is None:
+        divider = configured_divider_for_solver(solver, args)
+        if divider <= 1:
+            return cfg
+        cpu_spp = max(1, int(round(cfg.solver_steps_per_period / divider)))
     if cpu_spp == cfg.solver_steps_per_period:
         return cfg
 
@@ -295,9 +299,9 @@ def run_gpu_solver(cfg: BenchConfig, *, solver: str = "rk4") -> tuple[np.ndarray
                                      var_arrays={eps: np.asarray(cfg.eps_list, dtype=scalar_dtype),
                                                  A: np.asarray(cfg.A_list, dtype=scalar_dtype)},
                                      const_values=const_values, output_mode="mean", fp64=fp64,
-                                     solver=solver, solver_frequency=cfg.w,
+                                     solver=solver.partition("@")[0], solver_frequency=cfg.w,
                                      timings=cfg.timings, warmup_time=cfg.warmup_time,
-                                     return_timing_info=True)
+                                     return_timing_info=True, **gqis_backend(solver))
     LAST_GPU_RHS_STAGE_S = float((timing_info or {}).get("rhs_stage_s", np.nan))
 
     # mesolve_2D returns (eps, A) for this var_arrays order; plotting expects (A, eps).
@@ -509,18 +513,24 @@ def run_julia_gpu_solver(cfg: BenchConfig, *, julia_cmd: str) -> tuple[np.ndarra
 # -----------------------------------------------------------------------------
 
 
-def solver_dispatch(args: argparse.Namespace) -> dict[
+def solver_dispatch(args: argparse.Namespace, names=()) -> dict[
         str, Callable[[BenchConfig], tuple[np.ndarray, float]]]:
+    """Solver functions by name; ``names`` adds GQIS solvers with a backend suffix ("gqis_rk4@opencl")."""
+    suffixed = tuple(name for name in names if "@" in name)
     if getattr(args, "calibration", None) is not None:
         from Benchmark_03_accuracy_timestep_sweep import ACCURACY_SOLVER_SET, _run_accuracy_solver
         settings = {**args.calibration["settings"], "julia_cmd": args.julia_cmd,
                     "show_worker_progress": not getattr(args, "no_progress", False)}
         return {name: (lambda cfg, name=name: _run_accuracy_solver(name, cfg, settings))
-                for name in ACCURACY_SOLVER_SET}
+                for name in (*ACCURACY_SOLVER_SET, *suffixed)}
+    gqis_names = (*GQIS_SOLVERS, *(name for name in suffixed if base_solver(name) in GQIS_SOLVERS))
+    gpu_names = tuple(name for name in suffixed if base_solver(name) == "gpu")
     return {
         "gpu": run_gpu_solver,
         **{name: (lambda cfg, name=name: run_gpu_solver(cfg, solver=name.removeprefix("gqis_")))
-           for name in GQIS_SOLVERS},
+           for name in gqis_names},
+        **{name: (lambda cfg, name=name: run_gpu_solver(cfg, solver="rk4@" + name.partition("@")[2]))
+           for name in gpu_names},
         "python_cpu": run_python_cpu_solver,
         "python_ode_cpu": run_python_ode_cpu_solver,
         "qutip_cpu": run_qutip_cpu_solver,
@@ -530,7 +540,7 @@ def solver_dispatch(args: argparse.Namespace) -> dict[
 
 def run_solver(name: str, base_cfg: BenchConfig,
                args: argparse.Namespace) -> tuple[np.ndarray, float, BenchConfig]:
-    if name not in solver_dispatch(args):
+    if name not in solver_dispatch(args, (name,)):
         raise ValueError(f"Unknown solver '{name}'. Available solvers: {', '.join(SOLVERS)}")
 
     cfg = replace(config_for_solver(name, base_cfg, args),
@@ -543,7 +553,7 @@ def run_solver(name: str, base_cfg: BenchConfig,
     else:
         print(running, end="", flush=True)
 
-    p_mat, elapsed = solver_dispatch(args)[name](cfg)
+    p_mat, elapsed = solver_dispatch(args, (name,))[name](cfg)
 
     result = f"{name}: time={elapsed:8.3f}s  grid={cfg.nx}x{cfg.ny}  {solver_time_grid_label(name, cfg)}"
     if show_column_progress:
@@ -562,7 +572,7 @@ def normalize_mode_and_solver(args: argparse.Namespace) -> tuple[str, str]:
     solver = args.solver
     if args.mode_or_solver is not None:
         token = args.mode_or_solver
-        if token in SOLVER_SET:
+        if base_solver(token) in SOLVER_SET:
             mode, solver = "single", token
         else:
             mode = token
@@ -571,8 +581,10 @@ def normalize_mode_and_solver(args: argparse.Namespace) -> tuple[str, str]:
 
 def selected_solvers(mode: str, args: argparse.Namespace) -> tuple[str, ...]:
     if mode == "single":
+        check_solver_names((args.solver,), SOLVER_SET)
         return (args.solver, )
     if mode == "diff":
+        check_solver_names((args.solver, args.solver_b), SOLVER_SET)
         return tuple(dict.fromkeys((args.solver, args.solver_b)))
     if mode == "all":
         return SOLVERS
@@ -601,7 +613,7 @@ def warmup_gpu_solver_for_benchmark(base_cfg: BenchConfig, args: argparse.Namesp
 
     print(f"{name}: warmup/precalculation  grid={warm_cfg.nx}x{warm_cfg.ny}  "
           f"{solver_time_grid_label(name, warm_cfg)}")
-    _p_mat, _elapsed = solver_dispatch(args)[name](warm_cfg)
+    _p_mat, _elapsed = solver_dispatch(args, (name,))[name](warm_cfg)
     gc.collect()
 
 
@@ -652,7 +664,7 @@ def run_full_benchmark(base_cfg: BenchConfig, args: argparse.Namespace,
     gpu_first_rhs_stage_s = np.nan
     gpu_startup = {}
     calibration = getattr(args, "calibration", None)
-    gpu_names = {name for name in solvers if name == "gpu" or name.startswith("gqis_")}
+    gpu_names = {name for name in solvers if base_solver(name) == "gpu" or name.startswith("gqis_")}
 
     if calibration is not None:
         from Benchmark_03_accuracy_timestep_sweep import _warm_gqis
@@ -727,7 +739,7 @@ def run_full_benchmark(base_cfg: BenchConfig, args: argparse.Namespace,
         args.output_filename, script_dir=Path(__file__).resolve().parent)
     out_csv = Path(f"{output_stem}.csv")
     out_png = Path(f"{output_stem}.png")
-    metadata = collect_equipment_info()
+    metadata = collect_equipment_info(solvers)
     metadata.update({
         "system_levels": "4" if getattr(base_cfg, "problem", "two_level") == "four_level" else "2",
         "benchmark_solvers": ",".join(solvers),
@@ -809,9 +821,10 @@ def parse_args() -> argparse.Namespace:
                         help="single/all/diff/full_benchmark or a solver name")
     parser.add_argument("--mode",
                         choices=["single", "all", "diff", "full_benchmark"], default=None)
-    parser.add_argument("--solver", "--solver-a", dest="solver", choices=SOLVERS, default=None,
-                        help="solver for single mode or first solver for diff mode")
-    parser.add_argument("--solver-b", choices=SOLVERS, default=None)
+    parser.add_argument("--solver", "--solver-a", dest="solver", default=None,
+                        help="solver for single mode or first solver for diff mode; a GQIS solver can carry "
+                             "a backend, e.g. gqis_rk4@opencl:GPU")
+    parser.add_argument("--solver-b", default=None)
 
     parser.add_argument("--detuning-points", "--nx", dest="nx", metavar="DETUNING_POINTS",
                         type=int, default=None)
@@ -888,6 +901,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     settings = user_settings()
+    set_gqis_backend(settings)
     calibration_file = args.accuracy_dividers_file or settings["accuracy_dividers_file"]
     requested_mode = args.mode or args.mode_or_solver or settings["mode"]
     if calibration_file and requested_mode == "full_benchmark":
@@ -1069,7 +1083,7 @@ def main() -> None:
     cfg = make_config(args)
     solvers = selected_solvers(mode, args)
     if mode != "full_benchmark":
-        print_equipment_info()
+        print_equipment_info(solvers=solvers)
 
     if "python_cpu" in solvers and args.python_cpu_spp_divider > 1:
         print("Warning: python_cpu uses fixed-step RK4. Large step-density dividers can reduce "
@@ -1170,6 +1184,7 @@ def user_settings() -> dict:
     # "qutip_cpu": adaptive QuTiP CPU reference solver.
     # "julia_gpu": external Julia DifferentialEquations/DiffEqGPU solver.
     # Choose a name above for "solver", "solver_b", or the "solvers" list below.
+    # GQIS solvers run on gqis_backend; a suffix overrides it, e.g. "gqis_rk4@opencl", "gqis_rk4@opencl:CPU".
 
     # Select one complete benchmark mode configuration.
     mode_settings = {"mode": "full_benchmark", "solvers": "gpu,qutip_cpu,julia_gpu"}
@@ -1212,6 +1227,7 @@ def user_settings() -> dict:
         "qutip_output_density_divider": adaptive_cpu_output_density_divider,
         # Precision and output options.
         "gpu_precision": "fp32",  # "fp32" or "fp64" for GQIS
+        "gqis_backend": "auto",  # "auto", "cuda", "opencl", + ":device", e.g. "opencl:GPU" (gqis.list_devices())
         "cpu_precision": "fp64",  # "fp32" or "fp64" for python_cpu
         "plot_layout": "windows",  # "windows" or "panel"
         # Full-benchmark sweep limits.

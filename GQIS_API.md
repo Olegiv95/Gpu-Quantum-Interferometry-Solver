@@ -24,10 +24,10 @@ before version 1.0.
 
 ## `mesolve_2D`
 
-Build and solve a finite-dimensional Lindblad master equation over one or two parameter axes. One CUDA thread
+Build and solve a finite-dimensional Lindblad master equation over one or two parameter axes. One GPU thread
 integrates one parameter combination with the selected method. GQIS symbolically generates the
 right-hand side (RHS), meaning the time derivatives, of the reduced ordinary differential equation (ODE) system and
-compiles it as a CUDA kernel.
+compiles it as a CUDA kernel, run through CUDA or OpenCL (see [backend](#backend-cuda-or-opencl)).
 
 ### Minimal Call
 
@@ -92,7 +92,7 @@ These five positional arguments are required.
 | `time_trace_every` | `None` | Store one trace value every specified number of solver steps. With stride `k`, stored times are `dt`, `(k+1)*dt`, `(2k+1)*dt`, and so on. Mutually exclusive with `time_trace_samples_per_period`. |
 | `time_trace_samples_per_period` | `None` | Number of trace samples to store per drive period (approximate). Requires `solver_samples_per_period`; the integer stride is `max(1, round(solver_samples_per_period / time_trace_samples_per_period))`. |
 | `solver_samples_per_period` | `None` | Number of solver integration steps per drive period, used only to convert trace density to a stride. |
-| `return_device` | `False` | Return CuPy result/trace arrays instead of copying them to NumPy. Trace times remain NumPy metadata. |
+| `return_device` | `False` | Return the result/trace arrays on the device (CuPy with CUDA, `pyopencl.array.Array` with OpenCL) instead of copying them to NumPy. Trace times remain NumPy metadata. |
 
 #### Initial-State Representations
 
@@ -143,8 +143,9 @@ appended to that tuple; without a trace the return is `(result, timing_info)`.
 - The elapsed time grid is uniform and begins at zero.
 - Kernel reuse is limited to one Python process; the cache of compiled kernels is not written to
   disk. A new Python process compiles its first model again.
-- Practical Hilbert-space size is limited by the cost of symbolic generation, NVRTC
-  compilation, CUDA register pressure, and GPU memory.
+- Practical Hilbert-space size is limited by the cost of symbolic generation, kernel
+  compilation, register pressure, and GPU memory.
+- Sweep size: at most 2^31 simulations in total; with CUDA also at most 524,280 values on the first axis.
 
 ## `odesolve_2D`: direct SymPy ODE sweeps
 
@@ -253,6 +254,8 @@ With `solver="tsit5a"`, `tlist` gives only the output times: every parameter poi
 between them, and `mean` outputs integrate over those steps with the trapezoidal rule. Its settings are passed
 as `adaptive_options=dict(...)`. Without `calibrate_timesteps`, the step tolerances below are used as given;
 with it, they are calibrated, see [automatic time-step calibration](#automatic-time-step-calibration).
+A step never crosses an output time, so the `tlist` spacing is the largest step. Calibration keeps `tlist`; for
+`mean` output of a slowly varying solution the average can need a finer `tlist` than the tolerances alone suggest.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -372,8 +375,8 @@ code generation and diagnostics, followed by the helper functions.
 A long evolution can be calculated in several calls without copying the state to the CPU between them.
 Both `mesolve_2D` and `odesolve_2D` have two options for this:
 
-- `return_device=True` returns the result and trace arrays as CuPy arrays on the GPU; the trace times stay
-  a NumPy array.
+- `return_device=True` returns the result and trace arrays on the GPU: CuPy arrays with CUDA,
+  `pyopencl.array.Array` with OpenCL. The trace times stay a NumPy array.
 - `t_in` sets the absolute time at which the call starts (default `0.0`).
 
 Request the full state as output, which is `output_mode="final_rho"` in `mesolve_2D` and the default
@@ -470,8 +473,31 @@ unknown names and conflicting values raise `ValueError`. Model inputs, `var_arra
 | `hoist_rho_independent` | `True` | Evaluate expressions that do not depend on the state once per thread, or once per solver stage together with the drive. |
 | `symbolic_workers` | `"auto"` | Number of parallel processes that build the symbolic Lindblad equations. `"auto"` uses one process below Hilbert-space dimension 10 and up to `max_symbolic_workers` from there on; an integer sets the number. For large Hilbert spaces, parallel execution shortens preparation several times. Not used by `odesolve_2D`. |
 | `max_symbolic_workers` | `None` | Upper limit for `"auto"`; `None` uses half the logical CPUs. |
-| `nvrtc_options` | empty tuple | Additional NVIDIA Runtime Compilation (NVRTC) options passed to `cupy.RawKernel`. A string or iterable of strings is accepted. |
+| `nvrtc_options` | empty tuple | Additional NVIDIA Runtime Compilation (NVRTC) options passed to `cupy.RawKernel` (CUDA backend). A string or iterable of strings is accepted. |
 | `Actual_Kernel_Save` | `False` | `True` saves `<caller>_Kernel.cu`; a string saves to that explicit path. Generated kernels are debugging artifacts and are ignored by the repository. |
+
+### Backend: CUDA Or OpenCL
+
+| Parameter | Type/default | Meaning |
+| --- | --- | --- |
+| `backend` | `"auto"` | `"auto"` uses CUDA when CuPy finds a CUDA device and otherwise OpenCL; `"cuda"` or `"opencl"` selects one. The backend and device used are printed once per setting (switch off with `gqis.report_backend = False`). Without either, the call raises an error. |
+| `device` | `None` | `None` selects the fastest device: for CUDA the current CuPy device (device 0, the fastest, by default), for OpenCL the device with the largest estimate of compute units x clock x vector width. `"GPU"` or `"CPU"` selects the fastest device of that type (`"CPU"` only through OpenCL). An integer selects by index, another string by part of the name, e.g. `"RTX"`; AMD GPUs appear under chip codes such as `"gfx1036"`. `gqis.list_devices()` (in Python) or `gqis-check` (in a terminal) lists the devices. With `"auto"`, a name that matches no CUDA device is looked up among the OpenCL devices. |
+
+Both backends run the same generated kernel: for OpenCL, GQIS translates the CUDA source to OpenCL C and
+compiles it with the device driver. On the same GPU, results and calculation times are almost the same; see the
+[CUDA and OpenCL comparison](BENCHMARKS.md#cuda-and-opencl) for measured times, differences and repeatability.
+
+OpenCL needs `pyopencl` (`pip install gqis[opencl]`) and an OpenCL driver: NVIDIA, AMD and Intel GPU
+drivers include one; CPUs need a CPU runtime (e.g. Intel's, which also runs on AMD CPUs). If the buffers exceed
+the memory of the device or its single-buffer limit (NVIDIA OpenCL: a quarter of the GPU memory), the sweep is
+split into several launches automatically. `nvrtc_options` applies to CUDA only, and `fp64=True` (or
+`tsit5a` with its default `fp64_time=True`) needs a device with FP64 support.
+
+`gqis.select_backend(backend="auto", device=None)` returns `(backend, device, device_name)` as a solve call
+with these arguments would use them (`device`: the CUDA index, `None` for the current CuPy device, or the
+`pyopencl` device), for example to process the results on the same device (Example 06).
+`gqis.list_devices()` prints the CUDA and OpenCL devices with their indices, marks the one that `"auto"` uses,
+and returns them as `(backend, index, name, "GPU"/"CPU")` tuples.
 
 ### ODE Code Generation
 
@@ -483,7 +509,7 @@ together with the drive at each solver stage, and combinations of runtime consta
 
 | Parameter | Type/default | Meaning |
 | --- | --- | --- |
-| `timings` | `False` | `True` or `"compact"` prints one line: preparation, GPU and total time, and whether the generated ODE and kernel were reused. `"full"` prints every preparation stage on its own line. |
+| `timings` | `False` | `True` or `"compact"` prints one line: preparation, GPU (OpenCL: the device name) and total time, and whether the generated ODE and kernel were reused. `"full"` prints every preparation stage on its own line. |
 | `return_timing_info` | `False` | Append a timing dictionary to the returned values, without console output. |
 | `beep_on_error` | `False` | Play a best-effort notification before raising for non-finite output. |
 | `ignore_non_finite_output` | `False` | Return not-a-number (NaN) or infinite (Inf) output instead of raising. Useful for accuracy sweeps that also record unstable working points. |
@@ -499,6 +525,7 @@ The timing dictionary contains:
 | `cached_rhs` | `"hit"` or `"miss"` for reuse of the generated ODE; `"provided"` for a [compiled RHS](#compiling-the-ode-once). |
 | `cached_kernel` | Reuse of the compiled kernel of the selected solver. |
 | `solver`, `solver_frequency`, `unroll` | Settings used by the call. |
+| `backend`, `device` | `"cuda"` or `"opencl"`, and the device name. |
 
 ### Full Lindblad Call Signature
 
@@ -522,6 +549,7 @@ mesolve_2D(
     solver_samples_per_period=None, Actual_Kernel_Save=False,
     beep_on_error=False, ignore_non_finite_output=False,
     t_in=0.0, return_device=False, calibrate_timesteps=None,
+    backend="auto", device=None,
     consts=None, initial=None, output=None, solver_options=None,
     codegen=None, diagnostics=None,
 )

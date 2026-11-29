@@ -60,6 +60,7 @@ def load_calibration(filename, problem, settings_file=None):
 
 def calibrated_config(name, cfg, calibration):
     divider = accuracy_divider_for_solver(calibration["dividers"], name)
+    name = name.partition("@")[0]  # a backend suffix reuses the solver's calibrated steps
     details = calibration["details"].get(name, {}) if name in calibration["dividers"] else {}
     base_steps = (calibration["base_steps"] if name in calibration["dividers"]
                   else calibration.get("fallback_base_steps", 256))
@@ -104,8 +105,9 @@ def run_calibrated_sweep(filename, *, problem, settings_file=None, solvers=None,
     print("Using the loaded model, duration, precision and adaptive settings.")
     for name in names:
         actual = calibrated_config(name, cfg, calibration)
-        source = "calibrated" if name in calibration["dividers"] else "fallback (not accuracy-validated)"
-        if name not in calibration["dividers"]:
+        calibrated = name.partition("@")[0] in calibration["dividers"]
+        source = "calibrated" if calibrated else "fallback (not accuracy-validated)"
+        if not calibrated:
             source += (f"; no entry for {name}; original base={calibration['fallback_base_steps']}"
                        f"; default divider={accuracy_divider_for_solver({}, name):g}")
         print(f"{name}: {solver_time_grid_label(name, actual)}; {source}")

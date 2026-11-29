@@ -1,4 +1,4 @@
-"""GPU phase-space projection, direct Matplotlib drawing and animation support.
+"""GPU phase-space projection (CUDA or OpenCL), direct Matplotlib drawing and animation support.
 
 Example 06 keeps the ODE and initial conditions; this helper handles display,
 video export and timing logs. Advanced settings are collected in RENDER_DEFAULTS.
@@ -24,6 +24,11 @@ try:
     import cupy as cp
 except ImportError:
     cp = None
+try:
+    import pyopencl as cl
+    import pyopencl.array as cl_array
+except ImportError:
+    cl = cl_array = None
 
 
 RENDER_DEFAULTS = {
@@ -72,6 +77,10 @@ def _normalize_state_output(result, grid_size: int, dtype):
 
     CuPy output remains on the device, including when reshaped for rendering.
     """
+    if cl_array is not None and isinstance(result, cl_array.Array):  # OpenCL: already the real state
+        if result.size != int(grid_size) * int(grid_size) * 2 or result.dtype != np.dtype(dtype):
+            raise RuntimeError(f"Unexpected final state from odesolve_2D: {result.shape} {result.dtype}.")
+        return result.reshape(grid_size, grid_size, 2)
     is_gpu = cp is not None and isinstance(result, cp.ndarray)
     xp = cp if is_gpu else np
     array = xp.real(result)
@@ -92,6 +101,110 @@ def _normalize_state_output(result, grid_size: int, dtype):
 
     target_dtype = xp.float64 if dtype == np.float64 else xp.float32
     return xp.ascontiguousarray(state, dtype=target_dtype)
+
+
+_OPENCL_SOURCE = r'''
+// OpenCL versions of the CUDA kernels below (phase_bin, phase_finalize, display_rgba).
+inline void atomic_add_float(volatile __global float* p, float v)
+{
+    union { unsigned int u; float f; } old_value, new_value;
+    do {
+        old_value.f = *p;
+        new_value.f = old_value.f + v;
+    } while (atomic_cmpxchg((volatile __global unsigned int*)p, old_value.u, new_value.u) != old_value.u);
+}
+
+__kernel void phase_bin(__global const float* points, __global const float* colors,
+                        __global unsigned int* counts, __global float* weighted,
+                        const int n, const int nx, const int ny, const int partitions,
+                        const float xmin, const float ymin, const float sx, const float sy)
+{
+    const int i = get_global_id(0);
+    if (i >= n) return;
+    const float x = points[2 * i];
+    const float v = points[2 * i + 1];
+    if (!isfinite(x) || !isfinite(v) || x < xmin || v < ymin) return;
+    const int ix = (int)((x - xmin) * sx);
+    const int iy = (int)((v - ymin) * sy);
+    if (ix >= 0 && ix < nx && iy >= 0 && iy < ny) {
+        const int pixel = (get_group_id(0) % partitions) * nx * ny + iy * nx + ix;
+        atomic_inc(&counts[pixel]);
+        atomic_add_float(&weighted[pixel], colors[i]);
+    }
+}
+
+__kernel void phase_finalize(__global const unsigned int* counts, __global const float* weighted,
+                             __global float* raster, const int n, const int partitions)
+{
+    const int i = get_global_id(0);
+    if (i >= n) return;
+    unsigned int count = 0;
+    float sum = 0.0f;
+    for (int part = 0; part < partitions; ++part) {
+        count += counts[part * n + i];
+        sum += weighted[part * n + i];
+    }
+    raster[i] = count ? sum / (float)count : NAN;
+}
+
+float4 pixel_color(__global const float* src, __global const float4* lut, int x, int y, int nx, int ny,
+                   int ncolors, float lo, float inv_range)
+{
+    x = max(0, min(nx - 1, x)); y = max(0, min(ny - 1, y));
+    float value = src[y * nx + x];
+    int index = ncolors; // Last LUT entry is the empty-bin colour.
+    if (isfinite(value)) {
+        float u = fmin(1.0f, fmax(0.0f, (value - lo) * inv_range));
+        index = min(ncolors - 1, (int)(u * ncolors));
+    }
+    return lut[index];
+}
+
+__kernel void display_rgba(__global const float* src, __global const float4* lut, __global uchar4* out,
+                           int nx, int ny, int width, int height, int ncolors,
+                           float lo, float inv_range, int linear,
+                           float u0, float u1, float v0, float v1)
+{
+    int i = get_global_id(0);
+    if (i >= width * height) return;
+    float x = (u0 + (i % width + 0.5f) * ((u1-u0) / width)) * nx - 0.5f;
+    float y = (v0 + (i / width + 0.5f) * ((v1-v0) / height)) * ny - 0.5f;
+    float4 c;
+    if (x < -0.5f || x > nx-0.5f || y < -0.5f || y > ny-0.5f) {
+        c = lut[ncolors];
+    } else if (linear) {
+        int ix = (int)floor(x), iy = (int)floor(y);
+        float fx = x - ix, fy = y - iy;
+        float4 a = pixel_color(src, lut, ix, iy, nx, ny, ncolors, lo, inv_range);
+        float4 b = pixel_color(src, lut, ix+1, iy, nx, ny, ncolors, lo, inv_range);
+        float4 d = pixel_color(src, lut, ix, iy+1, nx, ny, ncolors, lo, inv_range);
+        float4 e = pixel_color(src, lut, ix+1, iy+1, nx, ny, ncolors, lo, inv_range);
+        c = (a + fx*(b-a))*(1.0f-fy) + (d + fx*(e-d))*fy;
+    } else {
+        c = pixel_color(src, lut, (int)floor(x+0.5f), (int)floor(y+0.5f), nx, ny, ncolors, lo, inv_range);
+    }
+    out[i] = convert_uchar4(255.0f*c + 0.5f);
+}
+'''
+
+
+class OpenCLImageKernels:
+    """The image kernels compiled on the OpenCL device that runs GQIS (same context and queue)."""
+
+    def __init__(self, device):
+        from gqis.opencl_backend import context_and_queue
+
+        if cl is None:
+            raise ImportError("OpenCL display needs pyopencl.")
+        self.context, self.queue = context_and_queue(device)
+        program = cl.Program(self.context, _OPENCL_SOURCE).build()
+        self.kernels = {name: cl.Kernel(program, name) for name in ("phase_bin", "phase_finalize", "display_rgba")}
+
+    def run(self, name, n, *args):
+        """Launch one kernel over n work items in groups of 256 (CUDA: blocks of 256 threads)."""
+        size = (n + 255) // 256 * 256
+        self.kernels[name](self.queue, (size,), (256,),
+                           *(a.data if isinstance(a, cl_array.Array) else a for a in args))
 
 
 class PhaseRasterizer:
@@ -146,36 +259,85 @@ void phase_finalize(const unsigned int* counts, const float* weighted,
 '''
 
     def __init__(self, color_values: np.ndarray, *, x_range, v_range, bins,
-                 use_gpu: bool = True, partitions: int = 8):
+                 use_gpu: bool = True, partitions: int = 8, opencl=None):
         self.nx, self.ny = map(int, bins)
         self.xmin, self.xmax = map(float, x_range)
         self.ymin, self.ymax = map(float, v_range)
         self.colors = np.ascontiguousarray(color_values, dtype=np.float32)
-        self.use_gpu = bool(use_gpu and cp is not None)
+        self.opencl = opencl if use_gpu else None  # OpenCLImageKernels, or None for CUDA/NumPy
+        self.use_gpu = bool(use_gpu and (cp is not None or opencl is not None))
         self._point_count = int(self.colors.size)
         self.partitions = int(partitions)
         if self.partitions < 1:
             raise ValueError("histogram_partitions must be positive.")
 
-        if self.use_gpu:
+        pixels = self.nx * self.ny
+        if self.opencl is not None:
+            queue = self.opencl.queue
+            self._colors_gpu = cl_array.to_device(queue, self.colors)
+            self._points_gpu = cl_array.empty(queue, (self._point_count, 2), np.float32)
+            self._counts_gpu = cl_array.empty(queue, pixels * self.partitions, np.uint32)
+            self._weighted_gpu = cl_array.empty(queue, pixels * self.partitions, np.float32)
+            self._raster_gpu = cl_array.empty(queue, pixels, np.float32)
+        elif self.use_gpu:
             self._bin_kernel = cp.RawKernel(self._BIN_KERNEL_SOURCE, "phase_bin")
             self._final_kernel = cp.RawKernel(self._FINAL_KERNEL_SOURCE, "phase_finalize")
             self._colors_gpu = cp.asarray(self.colors)
             self._points_gpu = None  # Allocate an upload buffer only for host input.
-            pixels = self.nx * self.ny
             self._counts_gpu = cp.empty(pixels * self.partitions, dtype=cp.uint32)
             self._weighted_gpu = cp.empty(pixels * self.partitions, dtype=cp.float32)
             self._raster_gpu = cp.empty(pixels, dtype=cp.float32)
 
     @property
     def backend_name(self) -> str:
+        if self.opencl is not None:
+            return "OpenCL kernel"
         return "CuPy RawKernel" if self.use_gpu else "NumPy"
+
+    def to_device(self, image):
+        """Upload a host raster to the display device."""
+        if self.opencl is not None:
+            return cl_array.to_device(self.opencl.queue, np.ascontiguousarray(image, dtype=np.float32))
+        return cp.asarray(image)
+
+    def synchronize(self):
+        if self.opencl is not None:
+            self.opencl.queue.finish()
+        else:
+            cp.cuda.get_current_stream().synchronize()
 
     def render(self, points, *, return_device=False):
         """Return one ``(ny, nx)`` float32 phase-space image."""
+        if self.opencl is not None:
+            return self._render_opencl(points, return_device=return_device)
         if self.use_gpu:
             return self._render_gpu(points, return_device=return_device)
         return self._render_cpu(points)
+
+    def _render_opencl(self, points, *, return_device=False):
+        if isinstance(points, cl_array.Array):
+            # No state copy in FP32; FP64 is converted only for display.
+            device_points = points.reshape(-1, 2)
+            if device_points.dtype != np.float32:
+                device_points = device_points.astype(np.float32)
+        else:
+            host = np.ascontiguousarray(np.asarray(points).reshape(-1, 2), dtype=np.float32)
+            if len(host) != self._point_count:
+                raise ValueError("Phase-space point count changed between animation frames.")
+            self._points_gpu.set(host)
+            device_points = self._points_gpu
+        self._counts_gpu.fill(0)
+        self._weighted_gpu.fill(0.0)
+        pixels = self.nx * self.ny
+        self.opencl.run("phase_bin", self._point_count, device_points, self._colors_gpu, self._counts_gpu,
+                        self._weighted_gpu, np.int32(self._point_count), np.int32(self.nx), np.int32(self.ny),
+                        np.int32(self.partitions), np.float32(self.xmin), np.float32(self.ymin),
+                        np.float32(self.nx / (self.xmax - self.xmin)),
+                        np.float32(self.ny / (self.ymax - self.ymin)))
+        self.opencl.run("phase_finalize", pixels, self._counts_gpu, self._weighted_gpu, self._raster_gpu,
+                        np.int32(pixels), np.int32(self.partitions))
+        raster = self._raster_gpu.reshape(self.ny, self.nx)
+        return raster if return_device else raster.get()
 
     def _render_gpu(self, points, *, return_device=False):
         if isinstance(points, cp.ndarray):
@@ -303,14 +465,18 @@ void display_rgba(const float* src, const float4* lut, uchar4* out,
 }
 '''
 
-    def __init__(self, cmap, color_min, color_max, interpolation):
+    def __init__(self, cmap, color_min, color_max, interpolation, opencl=None):
         if interpolation not in ("nearest", "bilinear"):
             raise ValueError("GPU display supports 'nearest' or 'bilinear'; disable "
                              "gpu_display_rgba for other Matplotlib filters.")
-        self.kernel = cp.RawKernel(self._SOURCE, "display_rgba")
+        self.opencl = opencl  # OpenCLImageKernels, or None for CUDA
         self.ncolors = int(cmap.N)
-        self.lut = cp.asarray(np.vstack((cmap(np.arange(self.ncolors)), cmap.get_bad())),
-                              dtype=cp.float32)
+        lut = np.vstack((cmap(np.arange(self.ncolors)), cmap.get_bad())).astype(np.float32)
+        if opencl is not None:
+            self.lut = cl_array.to_device(opencl.queue, lut)
+        else:
+            self.kernel = cp.RawKernel(self._SOURCE, "display_rgba")
+            self.lut = cp.asarray(lut)
         self.lo = np.float32(color_min)
         self.inv_range = np.float32(1.0/(color_max-color_min) if color_max > color_min else 0.0)
         self.linear = np.int32(interpolation == "bilinear")
@@ -321,6 +487,8 @@ void display_rgba(const float* src, const float4* lut, uchar4* out,
         width, height = display_size[:2]
         view = display_size[2:] or (0.0, 1.0, 0.0, 1.0)
         shape = (height, width, 4)
+        if self.opencl is not None:
+            return self._render_opencl(raster, shape, view)
         if shape != self.shape:
             self.device = cp.empty(shape, dtype=cp.uint8)
             self.host = [np.frombuffer(cp.cuda.alloc_pinned_memory(height*width*4),
@@ -336,6 +504,24 @@ void display_rgba(const float* src, const float4* lut, uchar4* out,
         host = self.host[self.slot]
         self.slot = 1-self.slot
         cp.asnumpy(self.device, out=host)  # Blocking: safe for Matplotlib on the GUI thread.
+        return host
+
+    def _render_opencl(self, raster, shape, view):
+        queue = self.opencl.queue
+        if shape != self.shape:
+            self.device = cl_array.empty(queue, shape, np.uint8)
+            self.host = [np.empty(shape, dtype=np.uint8) for _ in range(2)]
+            self.shape = shape
+        if not isinstance(raster, cl_array.Array):
+            raster = cl_array.to_device(queue, np.ascontiguousarray(raster, dtype=np.float32))
+        ny, nx = raster.shape
+        height, width = shape[:2]
+        self.opencl.run("display_rgba", width * height, raster, self.lut, self.device, np.int32(nx), np.int32(ny),
+                        np.int32(width), np.int32(height), np.int32(self.ncolors), self.lo, self.inv_range,
+                        self.linear, *(np.float32(v) for v in view))
+        host = self.host[self.slot]
+        self.slot = 1 - self.slot
+        cl.enqueue_copy(queue, host, self.device.data)  # Blocking: safe for Matplotlib on the GUI thread.
         return host
 
 
@@ -388,8 +574,11 @@ class DirectRGBAArtist(Artist):
 
 
 def animate_phase_space(advance, initial_state, initial_color, settings, *,
-                        drive_period, dt, total_steps, output_folder):
-    """Animate a device cloud using advance(state, t_in, steps) -> (state, timings)."""
+                        drive_period, dt, total_steps, output_folder, opencl_device=None):
+    """Animate a device cloud using advance(state, t_in, steps) -> (state, timings).
+
+    opencl_device: the pyopencl device that runs GQIS; the image is then made there with OpenCL kernels.
+    """
     settings = {**RENDER_DEFAULTS, **settings}
     fps_limit = float(settings.get("animation_max_fps", 0))
     if not np.isfinite(fps_limit) or fps_limit < 0:
@@ -411,6 +600,7 @@ def animate_phase_space(advance, initial_state, initial_color, settings, *,
         bins=settings["attractor_render_bins"],
         use_gpu=bool(settings.get("gpu_rasterization", True)),
         partitions=settings.get("histogram_partitions", 8),
+        opencl=OpenCLImageKernels(opencl_device) if opencl_device is not None else None,
     )
     initial_phase_image = rasterizer.render(initial_state)
     use_blit = bool(settings.get("animation_blit", False))
@@ -436,8 +626,8 @@ def animate_phase_space(advance, initial_state, initial_color, settings, *,
     phase_cmap.set_bad(color=settings["attractor_empty_color"], alpha=1.0)
     phase_norm = mcolors.Normalize(vmin=color_min, vmax=color_max)
     gpu_display = bool(settings.get("gpu_display_rgba", True)) and rasterizer.use_gpu
-    display = (GPUDisplayImage(phase_cmap, color_min, color_max,
-                              settings["attractor_interpolation"]) if gpu_display else None)
+    display = (GPUDisplayImage(phase_cmap, color_min, color_max, settings["attractor_interpolation"],
+                               rasterizer.opencl) if gpu_display else None)
     direct_draw = gpu_display and settings["direct_rgba_draw"]
     extent = [
         rasterizer.xmin, rasterizer.xmax, rasterizer.ymin, rasterizer.ymax,
@@ -445,7 +635,7 @@ def animate_phase_space(advance, initial_state, initial_color, settings, *,
 
     if direct_draw:
         redraw_display = GPUDisplayImage(phase_cmap, color_min, color_max,
-                                         settings["attractor_interpolation"])
+                                         settings["attractor_interpolation"], rasterizer.opencl)
         phase_img = DirectRGBAArtist(ax, extent, redraw_display, animated=use_blit)
         # Register the full data extent for the toolbar's Home/autoscale behavior.
         ax.update_datalim([(extent[0], extent[2]), (extent[1], extent[3])])
@@ -484,7 +674,7 @@ def animate_phase_space(advance, initial_state, initial_color, settings, *,
     if display is not None:
         fig.canvas.draw()
         # Warm the display kernel before playback; no ODE solve is needed.
-        initial_raster = cp.asarray(initial_phase_image)
+        initial_raster = rasterizer.to_device(initial_phase_image)
         initial_view = display_size()
         initial_rgba = display.render(initial_raster, initial_view)
         if direct_draw:
@@ -533,7 +723,7 @@ def animate_phase_space(advance, initial_state, initial_color, settings, *,
         # histogram while the GUI may rescale the displayed frame after a resize.
         source_raster = raster.copy() if direct_draw else None
         if gpu_display:
-            cp.cuda.get_current_stream().synchronize()  # Separate projection from display timing.
+            rasterizer.synchronize()  # Separate projection from display timing.
         raster_elapsed = time.perf_counter() - raster_start
         rgba_start = time.perf_counter()
         if display is not None:

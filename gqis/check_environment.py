@@ -1,4 +1,4 @@
-"""Check the local Python/CUDA environment for GQIS installations."""
+"""Check the local Python/CUDA/OpenCL environment for GQIS installations."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ import shutil
 import subprocess
 import sys
 
-REQUIRED_PACKAGES = (("numpy", "1.24", "core"), ("sympy", "1.11", "core"), ("cupy", "13",
-                                                                            "CUDA support"),
-                     )
+REQUIRED_PACKAGES = (("numpy", "1.24", "core"), ("sympy", "1.11", "core"))
+# At least one backend package is needed.
+BACKEND_PACKAGES = (("cupy", "13", "CUDA backend"), ("pyopencl", "0", "OpenCL backend"))
 OPTIONAL_PACKAGES = (("matplotlib", "3.7", "examples and plots"),
                      ("scipy", "1.10", "adaptive CPU benchmarks"), ("qutip", "5.0",
                                                                     "reference CPU benchmarks"),
@@ -153,6 +153,17 @@ def print_package_report() -> bool:
         if ok and not compatible:
             status = f"OUTDATED {status}; requires >={minimum}"
         print(f"{name:>12s}: {status} ({purpose})")
+    backend_found = False
+    for name, minimum, purpose in BACKEND_PACKAGES:
+        ok, status = import_status(name)
+        if ok and not version_at_least(status, minimum):
+            status = f"OUTDATED {status}; requires >={minimum}"
+            ok_all = False
+        backend_found = backend_found or ok
+        print(f"{name:>12s}: {status} ({purpose}; one backend is required)")
+    if not backend_found:
+        print("Backend check: FAILED neither CuPy (gqis[cuda12]) nor pyopencl (gqis[opencl]) is installed.")
+        ok_all = False
     for name, minimum, purpose in OPTIONAL_PACKAGES:
         ok, status = import_status(name)
         if ok and not version_at_least(status, minimum):
@@ -253,6 +264,29 @@ def print_cuda_report() -> bool:
         return False
 
 
+def print_opencl_report() -> bool:
+    ok, _status = import_status("pyopencl")
+    if not ok:
+        print("OpenCL check: skipped because pyopencl is missing.")
+        return False
+    from gqis.opencl_backend import device_name, estimated_throughput, list_devices, select_device
+
+    try:
+        devices = list_devices()
+        print(f"OpenCL devices: {len(devices)}")
+        fastest = select_device() if devices else None
+        for idx, device in enumerate(devices):
+            mark = " (default: fastest)" if device == fastest else ""
+            print(f"  [{idx}] {device_name(device)} ({device.platform.name.strip()}), "
+                  f"memory {device.global_mem_size / 1024**3:.2f} GB, "
+                  f"FP64 {'yes' if device.double_fp_config else 'no'}, "
+                  f"speed estimate {estimated_throughput(device) / 1e6:.2f}{mark}")
+        return bool(devices)
+    except Exception as exc:
+        print(f"OpenCL check: FAILED ({type(exc).__name__}: {exc})")
+        return False
+
+
 def _stage(number: int, total: int, title: str, check) -> bool:
     """Run one self-test stage; ``check`` returns (passed, detail) or raises."""
     import time
@@ -268,7 +302,7 @@ def _stage(number: int, total: int, title: str, check) -> bool:
     return passed
 
 
-def run_installation_test() -> bool:
+def run_installation_test(backend: str = "auto") -> bool:
     """Check every GQIS stage with small problems that have exact answers."""
     import numpy as np
     import sympy as sp
@@ -303,18 +337,20 @@ def run_installation_test() -> bool:
         amplitudes = np.array([1.0, 2.0], dtype=np.float32)
         tlist = np.linspace(0.0, np.pi, 257, dtype=np.float32)
         result, info = mesolve_2D(*rabi, tlist, var_arrays={A: amplitudes, **one_point},
-                                  output_mode="final", return_timing_info=True)
+                                  output_mode="final", return_timing_info=True, backend=backend)
         exact = np.sin(amplitudes * np.pi / 2) ** 2  # P(excited) = 1 and 0
         error = float(np.max(np.abs(np.real(result[:, 0]) - exact)))
+        backend_label = {"cuda": "CUDA", "opencl": "OpenCL"}[info["backend"]]
         return error < 1e-4, (f"Rabi P = sin^2(A t/2), error {error:.1e}; kernel build "
-                              f"{info['kernel_build_s']:.2f} s, GPU {info['gpu_kernel_s'] * 1e3:.1f} ms")
+                              f"{info['kernel_build_s']:.2f} s, {backend_label} on {info['device']} "
+                              f"{info['gpu_kernel_s'] * 1e3:.1f} ms")
 
     def dissipation():
         rates = np.array([0.5, 2.0], dtype=np.float32)
         tlist = np.linspace(0.0, 1.0, 129, dtype=np.float32)
         pump = sp.sqrt(gamma) * sp.Matrix([[0, 0], [1, 0]])
         result = mesolve_2D(sp.zeros(2), 0, [pump], excited, tlist,
-                            var_arrays={gamma: rates, **one_point}, output_mode="final")
+                            var_arrays={gamma: rates, **one_point}, output_mode="final", backend=backend)
         error = float(np.max(np.abs(np.real(result[:, 0]) - (1 - np.exp(-rates)))))
         return error < 1e-5, f"P = 1 - exp(-gamma t), error {error:.1e}"
 
@@ -322,7 +358,7 @@ def run_installation_test() -> bool:
         x, v, w = sp.symbols("x v w", real=True)
         frequencies = np.array([1.0, 2.0], dtype=np.float32)
         result = odesolve_2D([v, -w**2 * x], [x, v], [1, 0], np.linspace(0, 2, 257),
-                             var_arrays={w: frequencies})
+                             var_arrays={w: frequencies}, backend=backend)
         error = float(np.max(np.abs(result[:, 0, 0] - np.cos(2 * frequencies))))
         return error < 1e-5, f"harmonic oscillator x = cos(w t), error {error:.1e}"
 
@@ -330,7 +366,7 @@ def run_installation_test() -> bool:
         tlist = np.linspace(0.0, np.pi, 5, dtype=np.float32)  # deliberately too coarse
         result, info = mesolve_2D(*rabi, tlist, var_arrays={A: np.array([1.0], np.float32), **one_point},
                                   output_mode="final", calibrate_timesteps=True,
-                                  return_timing_info=True)
+                                  return_timing_info=True, backend=backend)
         steps = info["timestep_calibration"]["steps"]
         error = abs(float(np.real(result[0, 0])) - 1.0)
         return steps > 4 and error < 1e-2, f"4 -> {steps} steps, error {error:.1e}"
@@ -432,11 +468,11 @@ def run_benchmarks_test(julia_timeout: float = 900.0) -> int:
     return available
 
 
-def run_bounded_installation_test(timeout: float) -> bool:
-    """Run the CUDA/NVRTC installation test with a hard timeout."""
+def run_bounded_installation_test(timeout: float, backend: str = "auto") -> bool:
+    """Run the installation test with a hard timeout."""
     try:
         proc = subprocess.run([sys.executable, "-m", "gqis.check_environment",
-                               "--installation-test-worker"],
+                               "--installation-test-worker", "--backend", backend],
                               capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         if exc.stdout:
@@ -456,12 +492,14 @@ def run_bounded_installation_test(timeout: float) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check GQIS dependencies and CUDA availability.")
+    parser = argparse.ArgumentParser(description="Check GQIS dependencies and CUDA/OpenCL availability.")
     parser.add_argument("--installation-test", "--smoke", dest="installation_test",
                         action="store_true", help="run a small GPU installation test")
     parser.add_argument("--installation-test-timeout", "--smoke-timeout",
                         dest="installation_test_timeout", type=float, default=120.0,
                         help="maximum seconds for the GPU/NVRTC installation test")
+    parser.add_argument("--backend", choices=("auto", "cuda", "opencl"), default="auto",
+                        help="backend of the installation test (default: auto)")
     parser.add_argument("--installation-test-worker", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument("--check-julia-packages", action="store_true",
@@ -472,19 +510,21 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.installation_test_worker:
-        return 0 if run_installation_test() else 1
+        return 0 if run_installation_test(args.backend) else 1
     if args.installation_test_timeout <= 0.0:
         parser.error("--installation-test-timeout must be positive")
 
     packages_ok = print_package_report()
     print_external_report(check_julia_packages=args.check_julia_packages)
     cuda_ok = print_cuda_report()
-    installation_ok = (run_bounded_installation_test(args.installation_test_timeout)
+    opencl_ok = print_opencl_report()
+    installation_ok = (run_bounded_installation_test(args.installation_test_timeout, args.backend)
                        if args.installation_test else True)
     if args.installation_benchmarks_test:
         run_benchmarks_test()  # optional backends: warnings only, never a failed check
 
-    passed = packages_ok and cuda_ok and installation_ok
+    device_ok = {"auto": cuda_ok or opencl_ok, "cuda": cuda_ok, "opencl": opencl_ok}[args.backend]
+    passed = packages_ok and device_ok and installation_ok
     if passed:
         print("Environment check: PASS")
     else:

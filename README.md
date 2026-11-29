@@ -1,15 +1,17 @@
 # GPU Quantum Interferometry Solver (GQIS)
 
-The GPU Quantum Interferometry Solver (`GQIS`) is a Python/NVIDIA CUDA solver package for large sweeps over
+The GPU Quantum Interferometry Solver (`GQIS`) is a Python GPU solver package for large sweeps over
 parameters and initial conditions of driven open quantum systems and general ordinary differential equations (ODEs).
-GQIS evaluates independent simulations in parallel on an NVIDIA graphics processing unit (GPU), from small
-calculations to grids containing millions or even billions of parameter sets.
+GQIS evaluates independent simulations in parallel, typically on a graphics processing unit (GPU), from small
+calculations to grids containing millions or even billions of parameter sets. It runs through CUDA on NVIDIA GPUs
+and through OpenCL on any OpenCL device, including other GPUs and CPUs, at almost the same speed as CUDA on the
+same hardware.
 
 The model of the dissipative quantum system is written symbolically: the Hamiltonian, drive, collapse
 operators, and measured operator are SymPy expressions. GQIS converts this model into the system of
 equations and CUDA code used for the parameter sweep.
 
-The same CUDA engine also accepts general ODEs defined in SymPy directly, for various applications; see
+The same engine also accepts general ODEs defined in SymPy directly, for various applications; see
 [General ODE Sweeps](#general-ode-sweeps). The Lindblad interface `mesolve_2D` and the ODE interface
 `odesolve_2D` both return final values, time averages or the sampled time evolution.
 
@@ -40,8 +42,8 @@ Timing comparisons with QuTiP, Julia DiffEqGPU and dynamiqs are reported in
 
 ## Installation
 
-GQIS requires Python 3.10 or newer, an NVIDIA CUDA-capable GPU, a compatible NVIDIA driver, and CUDA libraries matching
-the selected CuPy package.
+GQIS requires Python 3.10 or newer and either an NVIDIA CUDA-capable GPU with a compatible NVIDIA driver and CUDA
+libraries matching the selected CuPy package, or any OpenCL device (see below).
 
 With a local CUDA 12 Toolkit, install:
 
@@ -57,7 +59,16 @@ pip install "gqis[cuda12]"
 ```
 
 Installing the CUDA libraries with pip, as above, has been tested with CUDA 12. When using a local Toolkit with another CUDA
-major version, replace `cuda12` with `cuda11` or `cuda13`. Verify the core solver installation with:
+major version, replace `cuda12` with `cuda11` or `cuda13`.
+
+For other GPUs or a CPU, install the OpenCL backend; it needs the OpenCL driver of the device (included in
+NVIDIA, AMD and Intel GPU drivers; CPUs need a CPU OpenCL runtime):
+
+```bash
+pip install "gqis[opencl]"
+```
+
+Verify the core solver installation with:
 
 ```bash
 gqis-check --installation-test
@@ -155,6 +166,15 @@ the full grid once. The chosen step is reused by later calls, so animations and 
 test only once. For `tsit5a`, which adapts its step size, the same procedure tightens the step tolerances
 instead of the step count. Every example contains a one-line switch for it; Example 02 has it on.
 Limits, settings and use in animations are described in [automatic time-step calibration](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/GQIS_API.md#automatic-time-step-calibration).
+
+### CUDA Or OpenCL
+
+By default GQIS uses CUDA when a CUDA device is available and otherwise OpenCL on the fastest OpenCL device.
+Set `backend="opencl"` or `"cuda"` to choose, and `device` to select a device: `"GPU"` or `"CPU"` (the fastest
+of that type), an index, or part of a name such as `"RTX"`; `gqis.list_devices()` lists them. Both run the same generated kernel and are equally accurate; on the same NVIDIA GPU their calculation
+times are almost the same, and their results differ by an RMS of at most 1e-5 of the largest result value.
+Each backend repeats its results bitwise. See [backend](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/GQIS_API.md#backend-cuda-or-opencl)
+and the [CUDA and OpenCL comparison](https://github.com/Olegiv95/Gpu-Quantum-Interferometry-Solver/blob/main/BENCHMARKS.md#cuda-and-opencl).
 
 ## Supported Models And Outputs
 
@@ -258,7 +278,7 @@ For a new model, the pipeline has the following stages (`odesolve_2D` starts fro
   <tr align="center">
     <td><strong>8.</strong> Launch the 2D sweep:<br>one thread per point</td>
     <td>&larr;</td>
-    <td><strong>7.</strong> Compile and cache<br>with CuPy and the CUDA compiler</td>
+    <td><strong>7.</strong> Compile and cache<br>with CuPy (CUDA)<br>or pyopencl (OpenCL)</td>
     <td>&larr;</td>
     <td><strong>6.</strong> Insert code into<br>the kernel template</td>
     <td>&larr;</td>
@@ -294,6 +314,8 @@ To run the examples, install their optional dependencies, including Matplotlib:
 ```bash
 pip install "gqis[cuda12,examples]"
 ```
+
+With the OpenCL backend, use `gqis[opencl,examples]`.
 
 | Script | Demonstration |
 | --- | --- |
@@ -397,7 +419,7 @@ Benchmarks involving QuTiP, CPU ODE solvers or Julia, and the full Benchmark 04 
 
 ## Project Layout
 
-- `gqis/` contains the solver, public interface, environment checker, and CUDA kernel template.
+- `gqis/` contains the solver, public interface, environment checker, CUDA kernel template and its OpenCL translation.
 - `Examples/` contains runnable tutorials; their generated files go to `Examples/results/`.
 - `Benchmarks/` contains numerical comparisons and scaling measurements; their generated files go to
   `Benchmarks/results/`.

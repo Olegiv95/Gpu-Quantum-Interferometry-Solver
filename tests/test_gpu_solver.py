@@ -236,9 +236,6 @@ def test_calibration_meets_limits_for_ode_outputs(solver, output):
     from gqis import odesolve_2D
     import gqis.solver as core
 
-    if solver == "tsit5a" and output == "mean":
-        pytest.skip("tsit5a averages with the trapezoidal rule over its steps; with a smooth solution "
-                    "and a coarse tlist this quadrature error is not controlled by the step tolerance")
     x, v, t, damping, amplitude = sp.symbols("x v t damping amplitude", real=True)
     axes = {damping: np.linspace(0.1, 0.5, 16), amplitude: np.linspace(0.1, 1.0, 16)}
 
@@ -250,7 +247,10 @@ def test_calibration_meets_limits_for_ode_outputs(solver, output):
     options = {"observable": dict(observable=x**2 + v**2), "mean": dict(output_mode="mean"),
                "trace": dict(return_time_trace=True, time_trace_every=8), "final": {}}[output]
     core._TIMESTEP_CALIBRATION_CACHE.clear()
-    result = run(64, solver=solver, calibrate_timesteps=limits, **options)
+    # tsit5a calibration tightens its step tolerances on the given tlist; its mean averages over steps capped
+    # by the tlist spacing, so the mean needs a finer tlist (256 intervals; 64 just misses the limits).
+    intervals = 256 if solver == "tsit5a" and output == "mean" else 64
+    result = run(intervals, solver=solver, calibrate_timesteps=limits, **options)
     if output == "trace":
         _, trace, times = result
         _, fine_trace, fine_times = run(16384, return_time_trace=True)
@@ -260,7 +260,8 @@ def test_calibration_meets_limits_for_ode_outputs(solver, output):
     elif output == "mean":  # reference: exact time integral of a fine trace
         _, fine_trace, fine_times = run(16384, return_time_trace=True)
         states = np.concatenate([np.broadcast_to([1.0, 0.0], fine_trace.shape[:2] + (1, 2)), fine_trace], axis=2)
-        reference = np.trapezoid(states, np.concatenate([[0.0], fine_times]), axis=2) / 20.0
+        steps = np.diff(np.concatenate([[0.0], fine_times]))[:, None]  # trapezoid rule over axis 2
+        reference = np.sum(0.5 * (states[:, :, 1:] + states[:, :, :-1]) * steps, axis=2) / 20.0
         _assert_within(result, reference, limits["rms_atol"], limits["max_atol"])
     else:
         _assert_within(result, run(16384, **options), limits["rms_atol"], limits["max_atol"])

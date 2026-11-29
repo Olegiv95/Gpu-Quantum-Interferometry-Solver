@@ -3,6 +3,7 @@
 This module converts symbolic Lindblad right-hand side (RHS) expressions into
 NVIDIA CUDA code, compiles them with CuPy and NVIDIA Runtime Compilation
 (NVRTC), and executes parameter sweeps on a graphics processing unit (GPU).
+Without a CUDA device the same code runs through OpenCL (``opencl_backend``).
 """
 
 import os
@@ -13,7 +14,6 @@ import warnings
 from dataclasses import dataclass, field
 from string import Template
 
-import cupy as cp
 import numpy as np
 import sympy as sp
 from sympy.printing.c import C99CodePrinter
@@ -23,6 +23,11 @@ from ._options import OPTION_GROUPS, apply_option_groups
 from .cuda_solvers import TSIT5A_DEFAULTS, get_solver_spec, normalize_solver_name
 
 try:
+    import cupy as cp
+except ImportError:  # OpenCL-only installation
+    cp = None
+
+try:
     import winsound
 except ImportError:
     winsound = None
@@ -30,6 +35,7 @@ except ImportError:
 # Independent caches let several integrators share one generated symbolic RHS.
 _RHS_CODE_CACHE = {}
 _KERNEL_CACHE = {}
+_BACKEND_CACHE = {}  # (backend, device) -> selected backend and device
 # Accepted time steps from calibrate_timesteps, kept separately from compiled kernels.
 _TIMESTEP_CALIBRATION_CACHE = {}
 
@@ -78,6 +84,120 @@ def _play_notification_beep(kind):
             winsound.Beep(1175, 180)
     except RuntimeError:
         print("\a", end="", flush=True)
+
+
+def _cuda_device_names():
+    """Names of the CUDA devices CuPy can use; empty without CuPy, driver or device."""
+    if cp is None:
+        return []
+    try:
+        count = int(cp.cuda.runtime.getDeviceCount())
+        return [cp.cuda.runtime.getDeviceProperties(i)["name"].decode() for i in range(count)]
+    except Exception:  # CuPy raises its own error types when no driver or device is present
+        return []
+
+
+def list_devices():
+    """Print the CUDA and OpenCL devices with the indices accepted by ``device``; return them as
+    (backend, index, name, kind) tuples. "default" marks the device that backend="auto" uses."""
+    rows = [("cuda", i, name, "GPU") for i, name in enumerate(_cuda_device_names())]
+    opencl_default = None
+    try:
+        from . import opencl_backend
+        cl = opencl_backend._import_pyopencl()
+        devices = opencl_backend.list_devices()
+        opencl_default = opencl_backend.select_device() if devices else None
+        rows += [("opencl", i, opencl_backend.device_name(d), "CPU" if d.type & cl.device_type.CPU else "GPU")
+                 for i, d in enumerate(devices)]
+    except ImportError:
+        devices = []
+    auto = (("cuda", cp.cuda.Device().id) if any(r[0] == "cuda" for r in rows)
+            else ("opencl", devices.index(opencl_default)) if opencl_default is not None else None)
+    for backend, title in (("cuda", "CUDA"), ("opencl", "OpenCL")):
+        found = [r for r in rows if r[0] == backend]
+        print(f"{title} devices (backend=\"{backend}\"):{'' if found else ' none'}")
+        for _, index, name, kind in found:
+            print(f"  [{index}] {name} ({kind}){'  default' if auto == (backend, index) else ''}")
+    print('device=: index, part of the name, or "GPU" / "CPU" for the fastest of that type.')
+    return rows
+
+
+def select_backend(backend="auto", device=None):
+    """Return (backend, device, device name) that a solve call with these arguments uses.
+
+    Arguments as in mesolve_2D: backend "auto" (CUDA if a CUDA device works, otherwise OpenCL), "cuda" or
+    "opencl"; device None (CUDA: the current CuPy device, by default the fastest; OpenCL: the fastest by
+    ``opencl_backend.estimated_throughput``), "GPU" / "CPU" (the fastest of that type; "GPU" with CUDA as
+    None), an index, or part of the device name. With "auto", a name that matches no CUDA device, and
+    "CPU", are looked up among the OpenCL devices.
+    Returned: backend "cuda" or "opencl"; device the CUDA index (None: the current CuPy device) or the
+    pyopencl device, e.g. to draw results on the same device (Example 06).
+    The chosen backend and device are printed once per setting; ``gqis.report_backend = False`` switches
+    this off.
+    """
+    key = (backend, device)
+    if key in _BACKEND_CACHE:
+        return _BACKEND_CACHE[key]
+    if backend not in {"auto", "cuda", "opencl"}:
+        raise ValueError("backend must be 'auto', 'cuda' or 'opencl'.")
+    kind = device.upper() if isinstance(device, str) and device.upper() in ("GPU", "CPU") else None
+    if kind == "CPU" and backend == "cuda":
+        raise ValueError("CUDA has no CPU device; use backend='opencl' (or 'auto') with device='CPU'.")
+    names = _cuda_device_names() if backend != "opencl" and kind != "CPU" else []
+    if backend == "cuda" and not names:
+        raise RuntimeError("No CUDA device found: install CuPy (gqis[cuda12]) and an NVIDIA driver, "
+                           "or use backend='opencl'.")
+    index = None
+    if names:
+        if device is None or kind == "GPU":
+            index = cp.cuda.Device().id
+        elif isinstance(device, (int, np.integer)):
+            if not 0 <= device < len(names):
+                raise ValueError(f"CUDA device index {device} is out of range 0..{len(names) - 1}.")
+            index = int(device)
+        else:
+            index = next((i for i, name in enumerate(names) if str(device).lower() in name.lower()), None)
+            if index is None and backend == "cuda":
+                raise ValueError(f"No CUDA device matches {device!r}. Available: {names}.")
+    if index is not None:
+        # None keeps following the current CuPy device; an explicit device is selected in each call.
+        selected = ("cuda", None if device is None or kind else index, names[index])
+    else:
+        from . import opencl_backend
+        try:
+            cl_device = opencl_backend.select_device(device)
+        except (ImportError, RuntimeError) as exc:
+            if backend == "opencl":
+                raise
+            raise RuntimeError("No suitable backend found: no CUDA device and no OpenCL device. Install "
+                               "gqis[cuda12] (NVIDIA) or gqis[opencl] together with a GPU or CPU OpenCL "
+                               f"driver ({exc})") from exc
+        selected = ("opencl", cl_device, opencl_backend.device_name(cl_device))
+    from . import report_backend
+    if report_backend:
+        print(f"GQIS backend: {'CUDA' if selected[0] == 'cuda' else 'OpenCL'} on {selected[2]}"
+              f"{' (selected automatically)' if backend == 'auto' else ''}.")
+    _BACKEND_CACHE[key] = selected
+    return selected
+
+
+def _to_host(array):
+    """NumPy copy of a CuPy or pyopencl device array; other arrays unchanged."""
+    if cp is not None and isinstance(array, cp.ndarray):
+        return cp.asnumpy(array)
+    return array.get() if type(array).__module__.startswith("pyopencl") else np.asarray(array)
+
+
+def _to_output_device(result, args):
+    """Move a host result to the device of the call when return_device is requested."""
+    if not args["return_device"]:
+        return result
+    backend, device, _ = select_backend(args["backend"], args["device"])
+    if backend == "cuda":
+        return cp.asarray(result)
+    import pyopencl.array as cl_array
+    from .opencl_backend import context_and_queue
+    return cl_array.to_device(context_and_queue(device)[1], np.ascontiguousarray(result))
 
 
 def _resolve_generated_kernel_path(actual_kernel_save):
@@ -900,13 +1020,14 @@ def _print_timings(api_name, info, mode):
     ode = {"miss": "new ODE", "hit": "reused ODE", "provided": "compiled ODE"}[info["cached_rhs"]]
     kernel = "new kernel" if info["cached_kernel"] == "miss" else "reused kernel"
     preparation, gpu, total = info["rhs_stage_s"], info["gpu_kernel_s"], info["total_s"]
+    device = "GPU" if info["backend"] == "cuda" else f"OpenCL ({info['device']})"
 
     def show(seconds):
         return f"{seconds * 1e3:.1f} ms" if seconds < 1.0 else f"{seconds:.2f} s"
 
     if mode != "full":
         print(f"{api_name}: preparation {show(preparation)} ({ode}, {kernel}), "
-              f"GPU {show(gpu)}, total {show(total)}")
+              f"{device} {show(gpu)}, total {show(total)}")
         return
     stages = [("symbolic ODE", info["ode_prepare_s"]), ("optimization", info["ode_optimize_s"]),
               ("CUDA code", info["code_emit_s"]), ("kernel build", info["kernel_build_s"])]
@@ -917,7 +1038,8 @@ def _print_timings(api_name, info, mode):
     for i, (name, seconds) in enumerate(stages):
         sign = "(" if i == 0 else "+"
         rows.append((f"  {sign} {name}", seconds, " )" if i == len(stages) - 1 else ""))
-    rows += [("  GPU calculation", gpu, ""),
+    rows += [("  GPU calculation", gpu, "") if info["backend"] == "cuda" else
+             ("  calculation", gpu, f"   {device}"),
              ("  other", max(0.0, total - preparation - gpu), "   transfer and checks"),
              ("  total", total, "")]
     print(f"{api_name} timings ({info['solver']}):")
@@ -1057,6 +1179,8 @@ def _undersampled_arguments(args, stride):
                 test[name][sym] = pick(values, axes[-1])
     if args["rho0_values"] is not None:
         values = args["rho0_values"]
+        if type(values).__module__.startswith("pyopencl"):
+            values = values.get()  # pyopencl arrays have no index-array selection
         values = values if hasattr(values, "ndim") else np.asarray(values)
         values = values[axes[0]] if axes else values
         test["rho0_values"] = values[:, axes[1]] if values.ndim == 3 and len(axes) > 1 else values
@@ -1306,7 +1430,7 @@ def _solve_with_timestep_calibration(args):
         if not np.all(np.isfinite(result)) and not args["ignore_non_finite_output"]:
             raise RuntimeError("Non-finite values detected in mesolve_2D output. Try reducing dt "
                                "(increase time samples) or check model parameters/RHS.")
-        return cp.asarray(result) if args["return_device"] else result
+        return _to_output_device(result, args)
     # A value coarsened below the doubling result is tested only on undersampled points; if the
     # full grid is unstable somewhere, fall back to the doubling result and store that value.
     if info is not None:
@@ -1318,8 +1442,7 @@ def _solve_with_timestep_calibration(args):
     result = _solve_symbolic_system(**run_args)
     if fallback:
         values = result[0] if isinstance(result, tuple) else result
-        xp = cp if args["return_device"] else np
-        if not bool(xp.all(xp.isfinite(values))):
+        if not bool(np.all(np.isfinite(_to_host(values)))):
             new_text = f"step tolerance {doubling:.2e}" if adaptive else f"{doubling} steps"
             warnings.warn(f"calibrate_timesteps: {chosen_text} passed on the test points but gave non-finite "
                           f"values on the full grid; using {new_text} instead.",
@@ -1722,8 +1845,8 @@ def mesolve_2D(H, Drive=None, Col_Ops=None, mean_operator=None, tlist=None,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
-               t_in=0.0, return_device=False, calibrate_timesteps=None, consts=None, initial=None, output=None,
-               solver_options=None, codegen=None, diagnostics=None):
+               t_in=0.0, return_device=False, calibrate_timesteps=None, backend="auto", device=None,
+               consts=None, initial=None, output=None, solver_options=None, codegen=None, diagnostics=None):
     args = dict(locals())
     groups = {name: args.pop(name) for name in OPTION_GROUPS}
     args, _ = apply_option_groups(mesolve_2D, args, groups)
@@ -1750,8 +1873,8 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                return_time_trace=False, time_trace_every=None,
                time_trace_samples_per_period=None, solver_samples_per_period=None,
                Actual_Kernel_Save=False, beep_on_error=False, ignore_non_finite_output=False,
-               t_in=0.0, return_device=False, calibrate_timesteps=None, compiled_rhs=None,
-               _ode_size=None, _state_trace=False, _time_trace_offset=0):
+               t_in=0.0, return_device=False, calibrate_timesteps=None, backend="auto", device=None,
+               compiled_rhs=None, _ode_size=None, _state_trace=False, _time_trace_offset=0):
     """
     Solve a Lindblad master equation over a two-dimensional parameter sweep on GPU.
 
@@ -1767,8 +1890,15 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         mean_operator: Symbolic operator whose expectation value is returned.
         t_in: Absolute initial time; drive stages use t_in plus elapsed stage time.
             Zero and nonzero values share the same symbolic RHS and compiled kernel.
-        return_device: Return CuPy output arrays instead of NumPy arrays. Device
+        return_device: Return CuPy output arrays instead of NumPy arrays (CUDA backend). Device
             rho0_values can be reused directly; finite checks synchronize a scalar.
+        backend: "auto" (default) uses CUDA when a CUDA device works and otherwise OpenCL,
+            with a one-time note naming the device; "cuda" or "opencl" selects one. Both run the
+            same generated kernel (OpenCL needs ``pyopencl``: ``pip install gqis[opencl]``).
+        device: None selects the fastest device (CUDA: the current CuPy device, device 0 by
+            default; OpenCL: estimated from compute units, clock and vector width), an integer
+            its index, a string part of its name (e.g. "gfx1036"). With backend="auto", a
+            name that matches no CUDA device is looked up among the OpenCL devices.
         tlist: Uniform, strictly increasing elapsed time samples beginning at zero. A
             list of ``M`` samples defines ``M - 1`` fixed solver intervals.
         var_arrays: Dict containing one or two sweep arrays, mapped to ParX/ParY
@@ -1829,7 +1959,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             ``max_symbolic_workers`` from Hilbert dimension 10 and one process below it
             (starting processes costs about 1-2 s); an integer sets the number. The generated
             equations are the same. ``max_symbolic_workers``: ``None`` means half the logical CPUs.
-        nvrtc_options: Additional NVIDIA Runtime Compilation (NVRTC) options.
+        nvrtc_options: Additional NVIDIA Runtime Compilation (NVRTC) options (CUDA backend).
         timings: True or "compact" prints one line with the preparation, GPU and
             total time; "full" prints every preparation stage on its own line.
         return_timing_info: If True, collect and return a timing dict together
@@ -1913,8 +2043,8 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         raise ValueError("t_in must be finite.")
     scalar_type = "double" if fp64 else "float"
     complex_type = "double2" if fp64 else "float2"
-    scalar_dtype = cp.float64 if fp64 else cp.float32
-    complex_dtype = cp.complex128 if fp64 else cp.complex64
+    scalar_dtype = np.float64 if fp64 else np.float32
+    complex_dtype = np.complex128 if fp64 else np.complex64
 
     var_arrays = {} if var_arrays is None else dict(var_arrays)
     rho0_var_arrays = {} if rho0_var_arrays is None else dict(rho0_var_arrays)
@@ -2018,6 +2148,9 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
 
     if timings not in (False, None, True, "compact", "full"):
         raise ValueError("timings must be False, True, 'compact' or 'full'.")
+    backend_name, backend_device, device_label = select_backend(backend, device)
+    if backend_name == "cuda" and backend_device is not None:
+        cp.cuda.Device(backend_device).use()
     collect_timings = bool(timings or return_timing_info)
     total_start = time.time() if collect_timings else 0.0
     rhs_stage_start = time.time() if collect_timings else 0.0
@@ -2057,6 +2190,7 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         solver_spec.source if solver_spec.name == "tsit5a" else "",  # adaptive_options variant
         return_time_trace, _state_trace, kernel_template_file, template_mtime,
         tuple(nvrtc_options) if not isinstance(nvrtc_options, str) else (nvrtc_options,),
+        backend_name, backend_device,  # a CuPy RawKernel itself compiles for each CUDA device it runs on
     )
 
     static_lines = list(fragments["static_lines"])
@@ -2232,13 +2366,17 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
             kernel_code = re.sub(r"\bfloat\b", "double", kernel_code)
         saved_kernel_path = _save_generated_kernel_file(Actual_Kernel_Save, kernel_code)
         # Compile kernel
-        if isinstance(nvrtc_options, str):
-            nvrtc_options = (nvrtc_options, )
-        time_evolution_kernel = cp.RawKernel(kernel_code, "time_evolution_kernel",
-                                             options=tuple(nvrtc_options))
-        # Compile now (CuPy otherwise compiles on the first launch), so gpu_kernel_s is the
-        # calculation only, also on the first call.
-        time_evolution_kernel.compile()
+        if backend_name == "opencl":
+            from .opencl_backend import OpenCLKernel
+            time_evolution_kernel = OpenCLKernel(kernel_code, backend_device)
+        else:
+            if isinstance(nvrtc_options, str):
+                nvrtc_options = (nvrtc_options, )
+            time_evolution_kernel = cp.RawKernel(kernel_code, "time_evolution_kernel",
+                                                 options=tuple(nvrtc_options))
+            # Compile now (CuPy otherwise compiles on the first launch), so gpu_kernel_s is the
+            # calculation only, also on the first call.
+            time_evolution_kernel.compile()
         cached = {"kernel": time_evolution_kernel,
                   "uses_const_arr_arg": has_const_arg_marker,
                   "uses_rho0_arr_arg": uses_rho0_values,
@@ -2265,37 +2403,53 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
     stage_times["kernel_build_s"] = time.time() - kernel_build_start
     rhs_stage_time = (time.time() - rhs_stage_start) if collect_timings else 0.0
 
-    # 3) Upload sweep axes and launch kernel.
-    def to_device(x):
-        """Convert a host array to a CuPy array with the selected scalar dtype."""
-        return x.astype(scalar_dtype, copy=False) if isinstance(x, cp.ndarray) else cp.asarray(x, dtype=scalar_dtype)
+    # 3) Upload sweep axes and launch kernel. OpenCL launches from NumPy arrays, or with return_device
+    # from pyopencl arrays that stay on the device (like CuPy arrays with CUDA).
+    opencl = backend_name == "opencl"
+    xp = np if opencl else cp
+    if opencl:
+        import pyopencl.array as cl_array
 
-    ParX_list = to_device(next(iter(var_arrays.values())))
-    ParY_list = (to_device(list(var_arrays.values())[1]) if len(var_arrays) > 1 else
-                 cp.zeros(1, dtype=scalar_dtype))
+    def to_backend(x, keep_device=False):
+        """Convert an array to a NumPy (OpenCL) or CuPy (CUDA) array with the selected scalar dtype;
+        with keep_device, an OpenCL device array stays on the device."""
+        if opencl and cp is not None and isinstance(x, cp.ndarray):
+            x = cp.asnumpy(x)
+        if opencl and isinstance(x, cl_array.Array):
+            if keep_device:
+                return x.astype(scalar_dtype) if x.dtype != scalar_dtype else x
+            x = x.get()
+        return xp.asarray(x, dtype=scalar_dtype)
+
+    def zeros(shape, dtype):
+        if opencl and return_device:
+            return cl_array.zeros(time_evolution_kernel.queue, shape, dtype)
+        return xp.zeros(shape, dtype=dtype)
+
+    ParX_list = to_backend(next(iter(var_arrays.values())))
+    ParY_list = (to_backend(list(var_arrays.values())[1]) if len(var_arrays) > 1 else
+                 xp.zeros(1, dtype=scalar_dtype))
     num_X, num_Y = int(len(ParX_list)), int(len(ParY_list))
     rho0_arr = None
     if uses_rho0_values:
-        rho0_np = cp.asarray(rho0_values, dtype=scalar_dtype)
+        rho0_np = to_backend(rho0_values, keep_device=True)
         nred = state_size
         if rho0_np.shape == (num_X, nred) and num_Y == 1:
             rho0_np = rho0_np.reshape(num_X, 1, nred)
         if rho0_np.shape != (num_X, num_Y, nred):
             raise ValueError(f"rho0_values must have shape ({num_X}, {num_Y}, {nred}) "
                              f"or ({num_X}, {nred}) when num_Y=1; got {rho0_np.shape}.")
-        rho0_arr = cp.asarray(rho0_np.reshape(num_X * num_Y, nred), dtype=scalar_dtype)
+        rho0_arr = rho0_np.reshape(num_X * num_Y, nred)
+        if not (opencl and isinstance(rho0_arr, cl_array.Array)):
+            rho0_arr = xp.ascontiguousarray(rho0_arr)
     # Allocate output
     if effective_output_mode in {"final_rho", "mean_state"}:
-        results = cp.zeros((num_X, num_Y, state_size), dtype=scalar_dtype)
+        results = zeros((num_X, num_Y, state_size), scalar_dtype)
     else:
-        results = cp.zeros((num_X, num_Y), dtype=complex_dtype)
+        results = zeros((num_X, num_Y), complex_dtype)
     trace_shape = (num_X, num_Y, num_time_trace_host) + ((state_size,) if _state_trace else ())
-    time_trace_results = (cp.zeros(trace_shape, dtype=scalar_dtype if _state_trace else complex_dtype)
+    time_trace_results = (zeros(trace_shape, scalar_dtype if _state_trace else complex_dtype)
                           if return_time_trace else None)
-
-    # Grid/block
-    block_dim = (16, 8)
-    grid_dim = (int(np.ceil(num_Y / block_dim[0])), int(np.ceil(num_X / block_dim[1])))
 
     Cudt = scalar_dtype(uniform_dt_host)
     num_steps = num_steps_host
@@ -2309,52 +2463,78 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
         else:
             runtime_const_vals_eff = []
     if runtime_const_vals_eff:
-        const_arr = cp.asarray(runtime_const_vals_eff, dtype=scalar_dtype)
+        const_arr = xp.asarray(runtime_const_vals_eff, dtype=scalar_dtype)
     else:
         # If kernel expects Const_arr, use a tiny dummy buffer when runtime constants are unused.
-        const_arr = cp.zeros(1, dtype=scalar_dtype)
-    gpu_kernel_time = 0.0
-    if collect_timings:
-        ev_start = cp.cuda.Event()
-        ev_end = cp.cuda.Event()
-        ev_start.record()
-
-    kernel_args = [Cudt, num_X, num_Y, num_steps, warmup_steps, ParX_list, ParY_list]
-    if cached.get("has_time_input", False):
-        kernel_args.insert(1, scalar_dtype(t_in))
-    elif t_in != 0.0:
+        const_arr = xp.zeros(1, dtype=scalar_dtype)
+    if not cached.get("has_time_input", False) and t_in != 0.0:
         raise ValueError("Nonzero t_in requires the current CUDA kernel template.")
-    if cached.get("uses_const_arr_arg", False):
-        kernel_args.append(const_arr)
-    if cached.get("uses_rho0_arr_arg", False):
-        kernel_args.append(rho0_arr)
-    kernel_args.extend(scalar_dtype(value) for value in solver_spec.parameters)
     adaptive_steps = None
     if "adaptive_steps[" in solver_spec.source:  # tsit5a count_steps: (accepted, rejected)
-        adaptive_steps = cp.zeros((int(num_X), int(num_Y), 2), dtype=cp.int32)
-        kernel_args.append(adaptive_steps)
-    kernel_args.append(results)
-    if cached.get("uses_time_trace", False):
-        kernel_args.extend([time_trace_results, np.int32(time_trace_stride_host),
-                            np.int32(time_trace_offset_host), np.int32(num_time_trace_host)])
-    time_evolution_kernel(grid_dim, block_dim, tuple(kernel_args))
+        adaptive_steps = xp.zeros((int(num_X), int(num_Y), 2), dtype=np.int32)
+    gpu_kernel_time = 0.0
 
-    if collect_timings:
-        ev_end.record()
-        ev_end.synchronize()
-        gpu_kernel_time = cp.cuda.get_elapsed_time(ev_start, ev_end) / 1000.0
+    if opencl:
+        # Arguments by name; the launcher splits the ParX rows if the buffers exceed the device memory.
+        scalars = {"dt": Cudt, "t_in": scalar_dtype(t_in), "num_steps": np.int32(num_steps),
+                   "warmup_steps": warmup_steps, "time_trace_stride": np.int32(time_trace_stride_host),
+                   "time_trace_offset": np.int32(time_trace_offset_host),
+                   "num_time_trace": np.int32(num_time_trace_host),
+                   **{f"solver_param{i}": scalar_dtype(v) for i, v in enumerate(solver_spec.parameters)}}
+        row_inputs = {"ParX_list": ParX_list}
+        if rho0_arr is not None:
+            row_inputs["Rho0_arr"] = rho0_arr.reshape(num_X, -1)
+        row_outputs = {"results": results}
+        if time_trace_results is not None:
+            row_outputs["time_trace_results"] = time_trace_results
+        if adaptive_steps is not None:
+            row_outputs["adaptive_steps"] = adaptive_steps
+        gpu_kernel_time = time_evolution_kernel.launch(
+            num_X, num_Y, scalars, {"ParY_list": ParY_list, "Const_arr": const_arr}, row_inputs, row_outputs)
+    else:
+        if collect_timings:
+            ev_start = cp.cuda.Event()
+            ev_end = cp.cuda.Event()
+            ev_start.record()
+        kernel_args = [Cudt, num_X, num_Y, num_steps, warmup_steps, ParX_list, ParY_list]
+        if cached.get("has_time_input", False):
+            kernel_args.insert(1, scalar_dtype(t_in))
+        if cached.get("uses_const_arr_arg", False):
+            kernel_args.append(const_arr)
+        if cached.get("uses_rho0_arr_arg", False):
+            kernel_args.append(rho0_arr)
+        kernel_args.extend(scalar_dtype(value) for value in solver_spec.parameters)
+        if adaptive_steps is not None:
+            kernel_args.append(adaptive_steps)
+        kernel_args.append(results)
+        if cached.get("uses_time_trace", False):
+            kernel_args.extend([time_trace_results, np.int32(time_trace_stride_host),
+                                np.int32(time_trace_offset_host), np.int32(num_time_trace_host)])
+        block_dim = (16, 8)
+        grid_dim = (int(np.ceil(num_Y / block_dim[0])), int(np.ceil(num_X / block_dim[1])))
+        time_evolution_kernel(grid_dim, block_dim, tuple(kernel_args))
+        if collect_timings:
+            ev_end.record()
+            ev_end.synchronize()
+            gpu_kernel_time = cp.cuda.get_elapsed_time(ev_start, ev_end) / 1000.0
 
-    results_np = results if return_device else cp.asnumpy(results)
-    time_trace_np = ((time_trace_results if return_device else cp.asnumpy(time_trace_results))
-                     if return_time_trace else None)
-    output_xp = cp if return_device else np
-    if not bool(output_xp.all(output_xp.isfinite(results_np))):
+    to_host = (lambda a: a) if (return_device or opencl) else cp.asnumpy
+    results_np = to_host(results)
+    time_trace_np = to_host(time_trace_results) if return_time_trace else None
+    output_xp = cp if return_device and not opencl else np
+
+    def all_finite(array):
+        if opencl and return_device:
+            return time_evolution_kernel.count_non_finite(array) == 0
+        return bool(output_xp.all(output_xp.isfinite(array)))
+
+    if not all_finite(results_np):
         if not ignore_non_finite_output:
             if beep_on_error:
                 _play_notification_beep("error")
             raise RuntimeError("Non-finite values detected in mesolve_2D output. Try reducing dt "
                                "(increase time samples) or check model parameters/RHS.")
-    if return_time_trace and not bool(output_xp.all(output_xp.isfinite(time_trace_np))):
+    if return_time_trace and not all_finite(time_trace_np):
         if not ignore_non_finite_output:
             if beep_on_error:
                 _play_notification_beep("error")
@@ -2372,9 +2552,9 @@ def _solve_symbolic_system(H, Drive, Col_Ops, mean_operator, tlist,
                        "kernel_build_s": stage_times["kernel_build_s"],
                        "cached_rhs": rhs_cache_status, "cached_kernel": kernel_cache_status,
                        "solver": solver_spec.name, "solver_frequency": solver_frequency,
-                       "unroll": unroll}
+                       "unroll": unroll, "backend": backend_name, "device": device_label}
         if adaptive_steps is not None:
-            counts = cp.asnumpy(adaptive_steps)
+            counts = adaptive_steps if opencl else cp.asnumpy(adaptive_steps)
             timing_info["adaptive_steps"] = {"accepted": counts[..., 0], "rejected": counts[..., 1]}
     if timings:
         _print_timings("mesolve_2D" if _ode_size is None else "odesolve_2D", timing_info, timings)

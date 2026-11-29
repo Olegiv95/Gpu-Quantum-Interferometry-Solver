@@ -36,7 +36,8 @@ def save_map_csv(filename, eps_axis, A_axis, linear_values, db_values):
 
 
 def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, kappa, Ap, g1, wr2,
-                       averaging_skip_fraction=0.0, output_mode="quadrature", calibrate_timesteps=None, solver="rk4"):
+                       averaging_skip_fraction=0.0, output_mode="quadrature", calibrate_timesteps=None, solver="rk4",
+                       backend="auto", device=None):
     """Build symbolic model and run GPU solver for one interferogram."""
     # Convert all numerical grids to single precision. The default GPU kernel is
     # FP32 for maximum performance of consumer GPU,
@@ -105,7 +106,8 @@ def gpu_time_evolution(A_list, eps_list, tlist, delta, w, gamma1, gamma2, kappa,
                          # Initial fraction of time excluded from the time average.
                          warmup_time=averaging_skip_fraction,
                          solver=solver, solver_frequency=float(w),  # solver_frequency: used by anas5 only
-                         calibrate_timesteps=calibrate_timesteps)  # None uses tlist as given.
+                         calibrate_timesteps=calibrate_timesteps,  # None uses tlist as given.
+                         backend=backend, device=device)  # CUDA or OpenCL and the device; printed once.
 
     results_np = np.asarray(results)
     if output_mode == "probability":
@@ -173,7 +175,8 @@ def main() -> None:
                                Ap_abs, g1_abs, wr2,
                                averaging_skip_fraction=averaging_skip_fraction,
                                output_mode=settings["output_mode"],
-                               calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"])
+                               calibrate_timesteps=settings["calibrate_timesteps"], solver=settings["solver"],
+                               backend=settings["backend"], device=settings["device"])
     print(f"GPU solve time: {time.time() - gpu_start:.2f}s")
 
     # 6) Plot interferogram map -------------------------------------------
@@ -236,6 +239,8 @@ def user_settings() -> dict:
         # "calibrate_timesteps": None,  # None: uses solver_steps_per_period as given.
         # rms_atol / max_atol: allowed RMS / maximum error of the resulting values all over the map.
         # sample_stride: test grid subsampling coefficient.
+        "backend": "auto",  # "auto" (CUDA, else OpenCL), "cuda" or "opencl".
+        "device": None,  # None: fastest; "GPU", "CPU", index or name part (list: gqis.list_devices()).
         # Optional numerical-data export. Relative names go to Examples/results/.
         # CSV contains Origin-friendly XYZ columns and is ignored by Git.
         "save_data": False,

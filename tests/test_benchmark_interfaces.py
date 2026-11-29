@@ -10,8 +10,9 @@ import sympy as sp
 import Benchmark_01_two_level as benchmark_01
 import Benchmark_02_four_level_Interferometry as benchmark_02
 import Benchmark_03_accuracy_timestep_sweep as benchmark_03
-from Benchmark_full_tools import (accuracy_divider_for_solver, collect_equipment_info,
-                                  extrapolate_loglog, load_accuracy_dividers,
+from Benchmark_full_tools import (accuracy_divider_for_solver, base_solver, check_solver_names,
+                                  collect_equipment_info, extrapolate_loglog, gqis_backend,
+                                  load_accuracy_dividers, set_gqis_backend,
                                   should_extrapolate_next,
                                   sympy_to_julia_fp32,
                                   )
@@ -35,6 +36,24 @@ def test_accuracy_divider_file_aliases_and_fallbacks(tmp_path):
     assert accuracy_divider_for_solver(dividers, "julia_gpu") == 6
     assert accuracy_divider_for_solver(dividers, "qutip_cpu") == 10
     assert accuracy_divider_for_solver(dividers, "gqis_dp5") == 1
+
+
+def test_backend_suffix_selects_backend_and_device(monkeypatch):
+    monkeypatch.setenv("GQIS_BENCHMARK_BACKEND", "auto")  # restored after the test
+    assert gqis_backend("gqis_rk4") == {"backend": "auto", "device": None}
+    set_gqis_backend({"gqis_backend": "opencl:GPU"})
+    assert gqis_backend("gqis_rk4") == {"backend": "opencl", "device": "GPU"}
+    assert gqis_backend("gqis_rk4@cuda:1") == {"backend": "cuda", "device": 1}
+    assert gqis_backend("gqis_rk4@opencl:gfx1036") == {"backend": "opencl", "device": "gfx1036"}
+    assert base_solver("gqis_rk4@opencl:CPU") == "gqis_rk4"
+
+    valid = {"gpu", "gqis_rk4", "qutip_cpu"}
+    check_solver_names(("gqis_rk4", "gqis_rk4@opencl:CPU", "gpu@opencl", "qutip_cpu"), valid)
+    for bad in ("qutip_cpu@opencl", "gqis_nope@opencl"):
+        with pytest.raises(ValueError, match="Unknown solver"):
+            check_solver_names((bad,), valid)
+    dividers = {"gqis_rk4": 8.0}
+    assert accuracy_divider_for_solver(dividers, "gqis_rk4@opencl") == 8.0  # suffix reuses the calibration
 
 
 def test_two_level_diff_mode_accepts_every_solver_pair():
@@ -67,7 +86,7 @@ def test_four_level_mode_shorthands():
 def test_benchmark_metadata_records_numerical_package_versions():
     metadata = collect_equipment_info()
     assert metadata["python"]
-    assert metadata["gqis"] == "0.3.0"
+    assert metadata["gqis"] == "0.4.0"
     assert metadata["numpy"]
     assert metadata["sympy"]
     assert metadata["matplotlib"]

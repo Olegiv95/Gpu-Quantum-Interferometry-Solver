@@ -24,10 +24,11 @@ class OdeApiTests(unittest.TestCase):
         fake = SimpleNamespace(float32=np.float32, float64=np.float64,
             complex64=np.complex64, complex128=np.complex128, ndarray=np.ndarray,
             asarray=np.asarray, asnumpy=np.asarray, zeros=np.zeros, RawKernel=kernel,
-            all=np.all, isfinite=np.isfinite)
-        self.mock = patch.object(core, "cp", fake)
-        self.mock.start()
-        self.addCleanup(self.mock.stop)
+            all=np.all, isfinite=np.isfinite, ascontiguousarray=np.ascontiguousarray)
+        for mock in (patch.object(core, "cp", fake),
+                     patch.object(core, "select_backend", return_value=("cuda", None, "mock GPU"))):
+            mock.start()
+            self.addCleanup(mock.stop)
         for cache in (core._RHS_CODE_CACHE, core._KERNEL_CACHE, core._TIMESTEP_CALIBRATION_CACHE):
             cache.clear()
             self.addCleanup(cache.clear)

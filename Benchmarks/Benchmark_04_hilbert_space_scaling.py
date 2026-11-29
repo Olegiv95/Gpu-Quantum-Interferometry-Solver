@@ -189,16 +189,20 @@ def drive_frequency(system: str, physics: dict) -> float:
 
 def run_worker(job: dict) -> None:
     """Calculate ``job["solvers"]`` one by one; append one JSON line per event to the result file."""
-    import cupy as cp
-
-    from gqis import mesolve_2D
+    from gqis import mesolve_2D, select_backend
+    from Benchmark_full_tools import base_solver, gqis_backend
 
     def report(payload: dict) -> None:
         with open(job["result_file"], "a", encoding="utf-8") as stream:
             stream.write(json.dumps(payload) + "\n")
 
-    cp.zeros(1).sum()  # create the CUDA context outside the measured preparation
-    cp.cuda.Device().synchronize()
+    # Each GQIS solver runs on the gqis_backend setting or on its "@backend[:device]" suffix.
+    gqis_solvers = [s for s in job["solvers"] if s not in JULIA_SOLVERS]
+    if any(select_backend(**gqis_backend(s))[0] == "cuda" for s in gqis_solvers):
+        import cupy as cp
+
+        cp.zeros(1).sum()  # create the CUDA context outside the measured preparation
+        cp.cuda.Device().synchronize()
 
     build_start = time.perf_counter()
     if job["system"] == "qubit_resonator":
@@ -216,7 +220,6 @@ def run_worker(job: dict) -> None:
              model["A"]: np.linspace(0.0, model["A_max"], job["ny"], dtype=np.float32)}
     # Symbolic ODE, generated once for all solvers: a 1-point, 1-step call fills the GQIS RHS cache.
     # output_mode="final" keeps its kernel separate, so each solver below still compiles its own.
-    gqis_solvers = [s for s in job["solvers"] if s not in JULIA_SOLVERS]
     symbolic_s = 0.0
     if gqis_solvers:
         report({"solver": SYMBOLIC_PHASE, "event": "start", "counted_s": build_s})
@@ -224,17 +227,17 @@ def run_worker(job: dict) -> None:
         mesolve_2D(model["H"], model["drive"], model["col_ops"], model["mean_op"], tlist[:2],
                    var_arrays={model["eps"]: np.zeros(1, dtype=np.float32),
                                model["A"]: np.zeros(1, dtype=np.float32)},
-                   output_mode="final", solver=gqis_solvers[0].removeprefix("gqis_"),
-                   solver_frequency=model["w"])
+                   output_mode="final", solver=base_solver(gqis_solvers[0]).removeprefix("gqis_"),
+                   solver_frequency=model["w"], **gqis_backend(gqis_solvers[0]))
         symbolic_s = time.perf_counter() - symbolic_start
 
     for solver in job["solvers"]:
         # counted_s: time already in this solver's total_s before its own phase starts.
         report({"solver": solver, "event": "start",
                 "counted_s": build_s + (0.0 if solver in JULIA_SOLVERS else symbolic_s)})
-        if solver in ADAPTIVE_SOLVERS:
+        if base_solver(solver) in ADAPTIVE_SOLVERS:
             try:
-                result = run_tsit5a_point(job, model, sweep, float(tlist[-1]), build_s, symbolic_s)
+                result = run_tsit5a_point(job, model, sweep, float(tlist[-1]), build_s, symbolic_s, solver)
             except Exception as exc:  # stored in the CSV note; the next solver still runs
                 result = {"error": f"{type(exc).__name__}: {exc}".replace("\n", " ")}
             report({"solver": solver, "event": "result", **result})
@@ -247,8 +250,8 @@ def run_worker(job: dict) -> None:
             report({"solver": solver, "event": "result", **result})
             continue
         options = dict(var_arrays=sweep, warmup_time=job["averaging_skip_fraction"],
-                       solver=solver.removeprefix("gqis_"), solver_frequency=model["w"],
-                       return_timing_info=True)
+                       solver=base_solver(solver).removeprefix("gqis_"), solver_frequency=model["w"],
+                       return_timing_info=True, **gqis_backend(solver))
         fixed_steps = job.get("fixed_steps", {}).get(solver)
         if fixed_steps:  # step count calibrated at this solver's smallest size
             solver_tlist = np.linspace(0.0, float(tlist[-1]), int(fixed_steps) + 1, dtype=np.float32)
@@ -305,14 +308,15 @@ def _note_accuracy(row: dict) -> float:
 
 
 def run_tsit5a_point(job: dict, model: dict, sweep: dict, duration: float, build_s: float,
-                     symbolic_s: float) -> dict:
+                     symbolic_s: float, solver: str = ADAPTIVE_SOLVERS[0]) -> dict:
     """GQIS adaptive Tsit5: the per-step tolerance is calibrated like dynamiqs Tsit5 (same
-    limits on the final result) or reused from the calibration size; one timed full-grid call."""
+    limits on the final result) or reused from the calibration size; one timed full-grid call.
+    ``solver`` may carry a backend suffix, e.g. "gqis_tsit5a@opencl"."""
     from gqis import mesolve_2D
     from gqis.solver import TIMESTEP_CALIBRATION_DEFAULTS
     from Benchmark_04_hilbert_space_scaling_dynamiqs import calibrate
+    from Benchmark_full_tools import gqis_backend
 
-    solver = ADAPTIVE_SOLVERS[0]
     periods = float(job["simulation_periods"])
     tlist = np.linspace(0.0, duration, int(round(periods * job["adaptive_output_points_per_period"])) + 1)
     eps, amp = sweep[model["eps"]], sweep[model["A"]]
@@ -325,13 +329,13 @@ def run_tsit5a_point(job: dict, model: dict, sweep: dict, duration: float, build
             warmup_time=job["averaging_skip_fraction"], solver="tsit5a", solver_frequency=model["w"],
             return_timing_info=True, ignore_non_finite_output=True,
             adaptive_options={"step_rtol": tol, "step_atol": tol, "count_steps": True,
-                              "max_substeps": job["adaptive_max_substeps"]})
+                              "max_substeps": job["adaptive_max_substeps"]}, **gqis_backend(solver))
         return np.real(np.asarray(values)), info, time.perf_counter() - start
 
     def calibrated_tolerance():
         settings = {**TIMESTEP_CALIBRATION_DEFAULTS, "start_tol": 1e-2, "min_tol": 1e-9,
                     **job["calibrate_timesteps"]}
-        return calibrate(model, solver, duration, eps, amp, None, {"calibrate_timesteps": settings},
+        return calibrate(model, solver.partition("@")[0], duration, eps, amp, None, {"calibrate_timesteps": settings},
                          run_grid=lambda tol, e, a: solve(tol, e, a)[0])["accuracy"]
 
     tol = job.get("fixed_steps", {}).get(solver)
@@ -651,7 +655,7 @@ def parse_recalculate(entries) -> list[tuple[str, str]]:
         if text in {"failed", "timeout", "all"}:
             parsed.append(("status", text))
         elif ":" in text:
-            solver, size = (part.strip() for part in text.split(":", 1))
+            solver, size = (part.strip() for part in text.rsplit(":", 1))  # solver may contain "@opencl:GPU"
             parsed.append((solver, size))
         else:
             raise ValueError(f"Cannot read recalculate entry {entry!r}; use 'solver:size', "
@@ -757,7 +761,7 @@ def open_table(settings: dict) -> dict:
         print(f"Loaded {sum(len(r) for r in rows.values())} saved points from {csv_path}")
     metadata = {key: value for key, value in saved_metadata.items()
                 if any(key.startswith(f"{system} ") for system in rows)}
-    metadata = {**collect_equipment_info(), **metadata}
+    metadata = {**collect_equipment_info(settings["solvers"]), **metadata}
     for system in settings["systems"]:
         metadata.update(signature_metadata(settings_signature(settings, system)))
     metadata.update({"solvers": ",".join(settings["solvers"]), "precision": "fp32",
@@ -837,7 +841,7 @@ def run_system(settings: dict, system: str, table: dict) -> None:
             for solver in to_run:
                 source = calibration_source_point(rows, solver, size)
                 if source is not None:
-                    fixed_steps[solver] = (_note_accuracy(source) if solver in ADAPTIVE_SOLVERS
+                    fixed_steps[solver] = (_note_accuracy(source) if solver.partition("@")[0] in ADAPTIVE_SOLVERS
                                            else int(source["steps_per_trajectory"]))
                     steps_source[solver] = f"{STEPS_REUSED_NOTE} {label}={source['size']}"
         print(f"\n{system} {label}={size} (dim {dim}): calculating {', '.join(to_run)} "
@@ -919,7 +923,7 @@ def run_system(settings: dict, system: str, table: dict) -> None:
 
             def keep_steps(solver, result):
                 if result["status"] == "measured":
-                    fixed_steps[solver] = (result["accuracy"] if solver in ADAPTIVE_SOLVERS
+                    fixed_steps[solver] = (result["accuracy"] if solver.partition("@")[0] in ADAPTIVE_SOLVERS
                                            else int(result["steps_per_trajectory"]))
                     steps_source[solver] = CALIBRATED_HERE_NOTE
                 else:
@@ -1000,12 +1004,11 @@ def main(argv=None) -> None:
         worker_main(args.worker)
         return
     settings = apply_args(user_settings(), args)
+    from Benchmark_full_tools import check_solver_names, set_gqis_backend
     from gqis.cuda_solvers import available_solvers
 
-    valid = {f"gqis_{name}" for name in available_solvers()} | set(JULIA_SOLVERS)
-    unknown = [name for name in settings["solvers"] if name not in valid]
-    if unknown:
-        raise ValueError(f"Unknown solver(s) {unknown}; choose from {sorted(valid)}.")
+    set_gqis_backend(settings)
+    check_solver_names(settings["solvers"], {f"gqis_{name}" for name in available_solvers()} | set(JULIA_SOLVERS))
     table = open_table(settings)
     for system in settings["systems"]:
         run_system(settings, system, table)
@@ -1022,6 +1025,7 @@ def user_settings() -> dict:
     # "gqis_alshina6", "gqis_dop853", and the adaptive "gqis_tsit5a".
     # "julia_gpu_fp32_fopt": Julia DiffEqGPU fixed-step GPUTsit5 (FP32) with the GQIS reduced RHS,
     # calibrated with the same limits; needs Julia with DiffEqGPU, CUDA and StaticArrays.
+    # GQIS solvers run on gqis_backend; a suffix overrides it, e.g. "gqis_rk4@opencl", "gqis_rk4@opencl:CPU".
 
     # Saved points to calculate again (used by "continue" and "recalculate" actions).
     # Sizes are Nph or qubit counts.
@@ -1043,6 +1047,7 @@ def user_settings() -> dict:
         "sizes": {"qubit_resonator": (2, 3, 4, 5, 6, 7, 8, 9, 10),  # Nph; Hilbert-space dimension 2*Nph
                   "multi_qubit": (1, 2, 3, 4, 5)},  # qubit count n; Hilbert-space dimension 2**n
         "solvers": ("gqis_lserk4", "gqis_lserk4f", "gqis_tsit5", "gqis_dop853", "julia_gpu_fp32_fopt"),
+        "gqis_backend": "auto",  # "auto", "cuda", "opencl", + ":device", e.g. "opencl:GPU" (gqis.list_devices())
         "recalculate": recalculate,
         # Parameter grid (eps x A) and time grid, identical for every system size.
         "nx": 1024,  # detuning points

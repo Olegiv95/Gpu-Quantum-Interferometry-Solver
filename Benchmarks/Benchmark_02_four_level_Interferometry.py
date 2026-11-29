@@ -21,8 +21,11 @@ import sympy as sp
 
 from Benchmark_full_tools import (accuracy_divider_for_solver, benchmark_output_path,
                                   benchmark_sides, collect_equipment_info,
-                                  extrapolate_loglog, load_accuracy_dividers,
+                                  base_solver, calibrated_steps_for_solver, check_solver_names,
+                                  extrapolate_loglog, gqis_backend,
+                                  load_accuracy_dividers,
                                   parse_solver_list, plot_benchmark, print_equipment_info,
+                                  set_gqis_backend,
                                   run_calibrated_csv_update, save_benchmark_csv,
                                   should_extrapolate_next,
                                   terminate_process_tree, solver_time_grid_label,
@@ -168,6 +171,12 @@ def _build_four_level_symbolic(cfg: FourCfg):
     return H, drive_expr, col_ops, mean_op, eps, A, t, Drive
 
 
+def _gqis_method(name: str) -> str:
+    """GQIS method of a benchmark solver name with its backend suffix: "gqis_dp5@opencl" -> "dp5@opencl"."""
+    base, at, backend = name.partition("@")
+    return ("rk4" if base == "gpu" else base.removeprefix("gqis_")) + at + backend
+
+
 def run_gpu_solver(cfg: FourCfg, *, solver: str = "rk4") -> Tuple[np.ndarray, SolverTiming]:
     total_start = time.time()
     prep_start = time.time()
@@ -179,8 +188,8 @@ def run_gpu_solver(cfg: FourCfg, *, solver: str = "rk4") -> Tuple[np.ndarray, So
                                   var_arrays={eps_sym: np.asarray(cfg.eps_list, dtype=np.float32),
                                               A_sym: np.asarray(cfg.A_list, dtype=np.float32)},
                                   warmup_time=cfg.warmup_time, timings=cfg.timings,
-                                  solver=solver, solver_frequency=cfg.w_abs,
-                                  return_timing_info=True)
+                                  solver=solver.partition("@")[0], solver_frequency=cfg.w_abs,
+                                  return_timing_info=True, **gqis_backend(solver))
     compute_time = time.time() - compute_start
     p = np.abs(np.real(np.asarray(out))).T
     rhs_stage = float((timing_info or {}).get("rhs_stage_s", np.nan))
@@ -416,8 +425,8 @@ def run_julia_gpu_solver(cfg: FourCfg, julia_cmd: str = "julia",
 
 
 def run_solver(name: str, cfg: FourCfg, julia_cmd: str, timeout_s: Optional[float] = None):
-    if name == "gpu" or name in GQIS_SOLVERS:
-        return run_gpu_solver(cfg, solver="rk4" if name == "gpu" else name.removeprefix("gqis_"))
+    if base_solver(name) == "gpu" or base_solver(name) in GQIS_SOLVERS:
+        return run_gpu_solver(cfg, solver=_gqis_method(name))
     if name == "python_cpu":
         return run_python_cpu_solver(cfg)
     if name == "python_ode_cpu":
@@ -430,8 +439,8 @@ def run_solver(name: str, cfg: FourCfg, julia_cmd: str, timeout_s: Optional[floa
 
 
 def build_divided_cfg(cfg: FourCfg, num_t_divider: float) -> FourCfg:
-    """Return the same physical problem on a divided uniform time grid."""
-    if num_t_divider <= 1:
+    """Return the same physical problem on a divided uniform time grid (a divider below 1 refines it)."""
+    if num_t_divider == 1:
         return cfg
     cpu_num_steps = max(1, int(round(cfg.num_steps / num_t_divider)))
     t0 = float(cfg.tlist[0]) if cfg.num_t > 0 else 0.0
@@ -522,7 +531,7 @@ def warmup_gpu_solver_for_benchmark(cfg: FourCfg, side: int, name: str = "gpu") 
     print(f"{name}: warmup/precalculation  grid={len(warm_cfg.eps_list)}x{len(warm_cfg.A_list)}  "
           f"{solver_time_grid_label(name, warm_cfg)}")
     _p_mat, timing = run_gpu_solver(
-        warm_cfg, solver="rk4" if name == "gpu" else name.removeprefix("gqis_"))
+        warm_cfg, solver=_gqis_method(name))
     gc.collect()
     return float(timing.rhs_stage)
 
@@ -540,7 +549,7 @@ def run_full_benchmark(cfg: FourCfg, *, julia_cmd: str, solvers: tuple[str, ...]
     stopped: dict[str, bool] = {s: False for s in solvers}
     gpu_first_rhs_stage_s = np.nan
     gpu_startup = {}
-    gpu_names = {name for name in solvers if name == "gpu" or name in GQIS_SOLVERS}
+    gpu_names = {name for name in solvers if base_solver(name) == "gpu" or base_solver(name) in GQIS_SOLVERS}
     if solver_dividers is None:
         solver_dividers = {"gpu": 1.0, "julia_gpu": 1.0,
                            "python_cpu": float(python_cpu_divider),
@@ -622,7 +631,7 @@ def run_full_benchmark(cfg: FourCfg, *, julia_cmd: str, solvers: tuple[str, ...]
         output_filename, script_dir=Path(__file__).resolve().parent)
     out_csv = Path(f"{output_stem}.csv")
     out_png = Path(f"{output_stem}.png")
-    metadata = collect_equipment_info()
+    metadata = collect_equipment_info(solvers)
     metadata.update({
         "system_levels": str(cfg.N), "benchmark_solvers": ",".join(solvers),
         "simulation_periods": f"{simulation_periods:.9g}",
@@ -667,7 +676,7 @@ def run_full_benchmark(cfg: FourCfg, *, julia_cmd: str, solvers: tuple[str, ...]
 
 def normalize_mode_solver(mode: str, solver: str) -> tuple[str, str]:
     """Accept common shorthand: mode='qutip_cpu' means single qutip_cpu run."""
-    if mode in SOLVER_NAMES:
+    if base_solver(mode) in SOLVER_NAMES:
         print(f"Interpreting mode='{mode}' as mode='single', solver='{mode}'.")
         return "single", mode
     return mode, solver
@@ -675,8 +684,10 @@ def normalize_mode_solver(mode: str, solver: str) -> tuple[str, str]:
 
 def selected_solvers(mode: str, solver: str, solver_b: str) -> set[str]:
     if mode == "single":
+        check_solver_names((solver,), SOLVER_NAMES)
         return {solver}
     if mode == "diff":
+        check_solver_names((solver, solver_b), SOLVER_NAMES)
         return {solver, solver_b}
     if mode == "all":
         return set(SOLVER_NAMES)
@@ -691,10 +702,10 @@ def parse_args() -> argparse.Namespace:
                         help="single/all/diff/full_benchmark or a solver name")
     parser.add_argument("--mode", choices=["single", "all", "diff", "full_benchmark"],
                         default=None)
-    parser.add_argument("--solver", "--solver-a", dest="solver",
-                        choices=sorted(SOLVER_NAMES), default=None,
-                        help="solver for single mode or first solver for diff mode")
-    parser.add_argument("--solver-b", choices=sorted(SOLVER_NAMES), default=None)
+    parser.add_argument("--solver", "--solver-a", dest="solver", default=None,
+                        help="solver for single mode or first solver for diff mode; a GQIS solver can carry "
+                             "a backend, e.g. gqis_rk4@opencl:GPU")
+    parser.add_argument("--solver-b", default=None)
     parser.add_argument("--regime",
                         choices=["wd500", "wd1500", "drive_500_mhz", "drive_1500_mhz"],
                         default=None)
@@ -756,6 +767,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     settings = user_settings()
+    set_gqis_backend(settings)
     calibration_file = args.accuracy_dividers_file or settings["accuracy_dividers_file"]
     requested_mode = args.mode or args.mode_or_solver or settings["mode"]
     if calibration_file and requested_mode == "full_benchmark":
@@ -909,7 +921,7 @@ def main() -> None:
     if mode == "full_benchmark":
         active_solvers = set(parse_solver_list(args.full_solvers, SOLVER_NAMES))
     else:
-        print_equipment_info()
+        print_equipment_info(solvers=active_solvers)
     if "python_cpu" in active_solvers and python_cpu_num_t_divider > 1:
         print("Warning: python_cpu uses fixed-step RK4, not an adaptive solver. "
               "Large --python-cpu-step-density-divider values can reduce accuracy; "
@@ -935,13 +947,17 @@ def main() -> None:
                   Ap=Ap, g1=g1, wr2=wr2, A_list=A_list, eps_list=eps_list, tlist=tlist,
                   warmup_time=warmup_time, workers=workers, timings=bool(args.timings),
                   regime_name=regime, progress=not args.no_progress)
-    solver_dividers = {
-        name: (accuracy_divider_for_solver(accuracy_dividers, name)
-               if accuracy_dividers is not None else
-               {"python_cpu": python_cpu_num_t_divider,
-                "python_ode_cpu": python_ode_cpu_num_t_divider,
-                "qutip_cpu": qutip_cpu_num_t_divider}.get(name, 1.0))
-        for name in SOLVER_NAMES}
+    def time_grid_divider(name: str) -> float:
+        """Divider of this script's grid; a loaded calibration gives the solver's steps per period directly."""
+        if accuracy_dividers is None:
+            return {"python_cpu": python_cpu_num_t_divider, "python_ode_cpu": python_ode_cpu_num_t_divider,
+                    "qutip_cpu": qutip_cpu_num_t_divider}.get(name, 1.0)
+        steps = calibrated_steps_for_solver(accuracy_dividers, name)
+        return solver_steps_per_period / steps if steps else accuracy_divider_for_solver(accuracy_dividers, name)
+
+    solver_dividers = {name: time_grid_divider(name) for name in (*SOLVER_NAMES, *active_solvers)}
+    python_cpu_num_t_divider, python_ode_cpu_num_t_divider, qutip_cpu_num_t_divider = (
+        solver_dividers["python_cpu"], solver_dividers["python_ode_cpu"], solver_dividers["qutip_cpu"])
     cpu_cfgs = {name: build_divided_cfg(cfg, divider)
                 for name, divider in solver_dividers.items()}
 
@@ -956,8 +972,9 @@ def main() -> None:
           f"qutip_cpu={qutip_cpu_num_t_divider} "
           f"({solver_time_grid_label('qutip_cpu', cpu_cfgs['qutip_cpu'])})")
     if accuracy_dividers is not None:
-        print("Calibrated solver dividers: " + ", ".join(
-            f"{name}={divider:g}" for name, divider in solver_dividers.items()))
+        print("Calibrated steps per period: " + ", ".join(
+            f"{name}={calibrated_steps_for_solver(accuracy_dividers, name)}" for name in sorted(solver_dividers)
+            if calibrated_steps_for_solver(accuracy_dividers, name)))
     print(f"Base trajectory-step updates = {len(eps_list)}*{len(A_list)}*"
           f"{cfg.num_steps} = {total_steps:.4e}")
 
@@ -1053,6 +1070,7 @@ def user_settings() -> dict:
     # "qutip_cpu": adaptive QuTiP CPU reference solver.
     # "julia_gpu": external Julia DifferentialEquations/DiffEqGPU solver.
     # Choose a name above for "solver", "solver_b", or the "solvers" list below.
+    # GQIS solvers run on gqis_backend; a suffix overrides it, e.g. "gqis_rk4@opencl", "gqis_rk4@opencl:CPU".
 
     # Select one complete benchmark mode configuration.
     mode_settings = {"mode": "full_benchmark", "solvers": "gpu,qutip_cpu,julia_gpu"}
@@ -1095,6 +1113,7 @@ def user_settings() -> dict:
         "simulation_periods": 40,  # periods of driving
         "averaging_skip_fraction": 0.0,  # initial time fraction excluded from the average
         "cpu_worker_count": None,  # None uses os.cpu_count() - 1
+        "gqis_backend": "auto",  # "auto", "cuda", "opencl", + ":device", e.g. "opencl:GPU" (gqis.list_devices())
         # Keep fixed-step CPU RK4 on the same integration grid as GPU RK4.
         # Adaptive solvers may use a reduced requested-output/coefficient grid.
         "python_cpu_step_density_divider": 1,  # same RK4 step density as GPU
